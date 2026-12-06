@@ -1,4 +1,7 @@
 #!/bin/bash
+# ★ 用法警告：本脚本会 unbind/bind stmfts。若图形会话（gdm3/gnome-shell）正在运行，
+#   重新绑定后 mutter 手里是失效的旧 fd、不会打开新设备 → 触摸看起来被“杀掉”。
+#   会话中需要执行时必须按这个顺序：systemctl stop gdm3 → 本脚本 → systemctl start gdm3
 # G9209 触摸屏 / 触摸键 / audio codec 供电
 #
 # ============================================================

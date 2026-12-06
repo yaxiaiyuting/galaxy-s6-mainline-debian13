@@ -49,3 +49,34 @@
   做成真正的 regulator 驱动（或 DTS 用 `regulator-gpio`/`gpio-regulator` 绑到 PMIC），
   这样 stmfts 的 `power_off/power_on` 才有电气意义，不再依赖 userspace 脚本。
 - 面板 DPMS 关/开是否也会弄哑芯片尚未单独验证；若复现，把 repower 挂到 DPMS-on 事件上。
+
+---
+
+## 补充（2026-12-06）：这个脚本不能在图形会话活着的时候跑
+
+实测踩坑：在 gdm3/gnome-shell 正在运行时执行 `g9209-touch-power.sh`，**触摸会看起来"被杀掉"**。
+
+机理：
+
+1. 脚本会 `unbind` / `bind` 4-0049；
+2. 重新绑定后产生**新的** input 设备（inputN / eventM）；
+3. mutter 手里还攥着**已被销毁的旧 eventM 的 fd**，而它不会重新枚举/打开新设备；
+4. 于是 `stmfts_input_open()` 永远不跑 → 芯片收不到 `MT_SENSE_ON` → 不扫描、无中断；
+5. 表面现象：`fw_ver` 能读、两路电源都亮着（0xee/0xec）、驱动也 bound，但 `stmfts_irq` 计数冻结。
+
+> 早期之所以"看起来成功"，是因为测试时还有另一个进程（touchwatch.py）打开着设备，
+> 事件被它读到了，而 mutter 其实一直没收到 —— 这也是当时用户"用起来触摸还是没反应"的原因。
+
+**正确顺序**（会话中必须这样）：
+
+```bash
+systemctl stop gdm3            # 让 mutter 放掉 fd
+# 断开 tsp_io(0x66[0x42]=0x3c) + tsp_avdd(0x59[0x2e]=0x3c) 各 ≥2s
+# 上电 0xee / 0xec → unbind/bind 4-0049
+systemctl start gdm3           # 新会话会打开新设备
+```
+
+`g9209-touch-repower.service` 在开机阶段（会话起来之前）执行，因此不受此问题影响；
+警告已写入脚本头部。
+
+验证判据：`grep stmfts_irq /proc/interrupts` 随手指增长（实测 10 秒 +63）。
