@@ -28,7 +28,7 @@
 | **04-关键坑与已知问题.md** | 踩过的坑：cp2ap_wake 打断 PBL、900s 超时、BAR0=0 等 |
 | **05-设备实测数据.md** | 分区布局、固件清单、config、DTS 现状（全部实测） |
 | **06-给Gemini的调查路线.md** | 建议的推进顺序与最小验证点 |
-| `evidence/` | 原始证据：vendor diff 抽取（1689 行）、设备探测、固件清单 |
+| `evidence/` | 原始证据：vendor diff（1689 行）、设备探测、固件清单、**TeamNexus 的 pci-exynos.c 参考实现** |
 
 ---
 
