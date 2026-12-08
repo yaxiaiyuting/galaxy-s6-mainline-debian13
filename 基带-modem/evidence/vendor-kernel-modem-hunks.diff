@@ -1,0 +1,1689 @@
+--- a/arch/arm64/boot/dts/Makefile
++++ b/arch/arm64/boot/dts/Makefile
+@@ -62,7 +62,14 @@ dtb-$(CONFIG_BOARD_NOBLELTECAN) += exynos7420-noblelte_usa_00.dtb  \
+  exynos7420-noblelte_usa_09.dtb
+ 
+ dtb-$(CONFIG_BOARD_ZEROFLTE_UNI) += exynos7420-zeroflte_uni_open_06.dtb \
+- exynos7420-zeroflte_uni_open_07.dtb
++ exynos7420-zeroflte_uni_open_07.dtb \
++ exynos7420-zeroflte_chn_00.dtb \
++ exynos7420-zeroflte_chn_01.dtb \
++ exynos7420-zeroflte_chn_02.dtb \
++ exynos7420-zeroflte_chn_03.dtb \
++ exynos7420-zeroflte_chn_04.dtb \
++ exynos7420-zeroflte_eur_open_06_mdm.dtb \
++ exynos7420-zeroflte_eur_open_06_mdm_nohsic.dtb
+ dtb-$(CONFIG_BOARD_ZEROLTE_UNI) += exynos7420-zerolte_uni_open_06.dtb \
+  exynos7420-zerolte_uni_open_07.dtb \
+  exynos7420-zerolte_uni_open_08.dtb
+
+--- a/arch/arm64/configs/exynos7420-zeroflte_defconfig
++++ b/arch/arm64/configs/exynos7420-zeroflte_defconfig
+@@ -3365,18 +3373,21 @@ CONFIG_USB_SERIAL_PL2303=y
+ # CONFIG_USB_YUREX is not set
+ # CONFIG_USB_EZUSB_FX2 is not set
+ # CONFIG_USB_HSIC_USB3503 is not set
+-# CONFIG_USB_QCOM_DIAG_BRIDGE is not set
+-# CONFIG_USB_QCOM_MDM_BRIDGE is not set
+-# CONFIG_USB_QCOM_KS_BRIDGE is not set
+-# CONFIG_USB_QCOM_IPC_BRIDGE is not set
++# CONFIG_USB_EXYNOS_SWITCH is not set
++CONFIG_USB_QCOM_DIAG_BRIDGE=y
++# CONFIG_USB_QCOM_DIAG_BRIDGE_TEST is not set
++CONFIG_USB_QCOM_MDM_BRIDGE=y
++CONFIG_USB_QCOM_KS_BRIDGE=y
++CONFIG_USB_QCOM_IPC_BRIDGE=y
+ CONFIG_USB_PHY=y
+ # CONFIG_USB_OTG_WAKELOCK is not set
+ # CONFIG_NOP_USB_XCEIV is not set
+ # CONFIG_OMAP_CONTROL_USB is not set
+ # CONFIG_OMAP_USB3 is not set
+ CONFIG_SAMSUNG_USBPHY=y
+-# CONFIG_SAMSUNG_USB2PHY is not set
++CONFIG_SAMSUNG_USB2PHY=y
+ # CONFIG_SAMSUNG_DWC_USB2PHY is not set
++CONFIG_SAMSUNG_USB2PHY_CAL=y
+ CONFIG_SAMSUNG_USB2PHY_DUMMY=y
+ CONFIG_SAMSUNG_USB3PHY=y
+ CONFIG_SAMSUNG_USB3PHY_CAL=y
+@@ -3570,8 +3581,14 @@ CONFIG_RTC_DRV_SEC=y
+ # HID Sensor RTC drivers
+ #
+ # CONFIG_RTC_DRV_HID_SENSOR_TIME is not set
+-# CONFIG_ESOC is not set
+-# CONFIG_MHI is not set
++CONFIG_ESOC=y
++CONFIG_ESOC_DEV=y
++CONFIG_ESOC_CLIENT=y
++# CONFIG_ESOC_DEBUG is not set
++CONFIG_ESOC_MDM_4x=y
++CONFIG_ESOC_MDM_DRV=y
++CONFIG_MDM_HSIC_PM=y
++CONFIG_MHI=y
+ CONFIG_MHI_RMNET_DUMP=y
+ CONFIG_DMADEVICES=y
+ # CONFIG_DMADEVICES_DEBUG is not set
+
+--- a/arch/arm64/mach-exynos/subsystem_restart.c
++++ b/arch/arm64/mach-exynos/subsystem_restart.c
+@@ -729,10 +730,13 @@ int subsystem_restart_dev(struct subsys_device *dev)
+ 		__subsystem_restart_dev(dev);
+ 		break;
+ 	case RESET_SOC:
+-		panic("CP Crash - please soft reset and collect cp dump - %s crashed.", name);
++		/* [MDM-bringup] 原为 panic()。改为记录 + 执行 shutdown+powerup，
++		 * 这样用户态可以用 debugfs 的 "restart" 真正复位 modem（冷启动之外唯一手段）。 */
++		pr_err("CP Crash - please soft reset and collect cp dump - %s crashed. (restarting)\n", name);
++		__subsystem_restart_dev(dev);
+ 		break;
+ 	default:
+-		panic("CP Crash - subsys-restart: Unknown restart level!\n");
++		pr_err("CP Crash - subsys-restart: Unknown restart level! (continuing)\n");
+ 		break;
+ 	}
+ 	module_put(dev->owner);
+
+--- a/arch/arm64/mm/ioremap.c
++++ b/arch/arm64/mm/ioremap.c
+@@ -47,6 +47,9 @@ static void __iomem *__ioremap_caller(phys_addr_t phys_addr, size_t size,
+ 
+ 	/*
+ 	 * Don't allow wraparound, zero size or outside PHYS_MASK.
++	 *
++	 * [MDM-bringup][DIAG-IOREMAP k66] 这条路径上补一条打印：第 5~7 轮
++	 * 一直以为这里是"静默失败点之一"，实际上不是。
+ 	 */
+ 	last_addr = phys_addr + size - 1;
+ 	if (!size || last_addr < phys_addr || (last_addr & ~PHYS_MASK))
+@@ -69,6 +72,11 @@ static void __iomem *__ioremap_caller(phys_addr_t phys_addr, size_t size,
+ 		return NULL;
+ 	}
+ 
++	/*
++	 * [MDM-bringup][FIX-KPTR] 注意：本内核 kptr_restrict 默认为 4，
++	 * lib/vsprintf.c 会把任何非 NULL 的 %p/%pK 打印成 0。凡是要看指针
++	 * 真实取值的地方，一律用 %lx + (unsigned long) 强转。
++	 */
+ 	return (void __iomem *)(offset + addr);
+ }
+
+--- a/drivers/esoc/esoc-mdm-4x.c
++++ b/drivers/esoc/esoc-mdm-4x.c
+@@ -783,9 +783,15 @@ EXPORT_SYMBOL(mdm_get_modem_status);
+ static void mdm_set_hsic_ready(struct esoc_clink *esoc)
+ {
+ 	struct mdm_ctrl *mdm = get_esoc_clink_data(esoc);
+-	gpio_set_value(MDM_GPIO(mdm, AP2MDM_HSIC_READY), 0);
++	int g = MDM_GPIO(mdm, AP2MDM_HSIC_READY);
++	int v0 = gpio_get_value(g);
++	pr_err("[MDM-DIAG] set_hsic_ready ENTER gpio=%d before=%d valid=%d\n",
++		g, v0, gpio_is_valid(g));
++	gpio_set_value(g, 0);
+ 	msleep(10);
+-	gpio_set_value(MDM_GPIO(mdm, AP2MDM_HSIC_READY), 1);
++	pr_err("[MDM-DIAG] set_hsic_ready mid after_set0=%d\n", gpio_get_value(g));
++	gpio_set_value(g, 1);
++	pr_err("[MDM-DIAG] set_hsic_ready EXIT after_set1=%d\n", gpio_get_value(g));
+ }
+ 
+ /* Fail if any of the required gpios is absent. */
+
+--- a/drivers/esoc/esoc-mdm-drv.c
++++ b/drivers/esoc/esoc-mdm-drv.c
+@@ -171,10 +171,12 @@ static int mdm_subsys_powerup(const struct subsys_desc *crashed_subsys)
+ 		}
+ 	}
+ 
++	/* [MDM-bringup] 原为 60000ms；flashless boot 需要逐个镜像会话 + EFS + modem 自身启动，实测约 250-300s，
++	 * 300s 仍会超时并把 modem 拉进 ramdump 模式。放宽到 900s。 */
+ 	if (!wait_for_completion_timeout(&mdm_drv->boot_done,
+-		msecs_to_jiffies(60000))) {
+-		dev_err(&esoc_clink->dev, "Unable to boot\n");
+-		panic("CP BOOT UP FAIL - NEED CP DUMP");
++		msecs_to_jiffies(900000))) {
++		dev_err(&esoc_clink->dev, "Unable to boot (CP BOOT UP FAIL - NEED CP DUMP suppressed)\n");
++		return -EIO;
+ 	}
+ 
+ 	if (mdm_drv->boot_fail) {
+
+--- a/drivers/esoc/esoc_dev.c
++++ b/drivers/esoc/esoc_dev.c
+@@ -277,7 +277,8 @@ static long esoc_dev_ioctl(struct file *file, unsigned int cmd,
+ 		put_user(status, (unsigned long __user *)uarg);
+ 		break;
+ 	case ESOC_PANIC:
+-		panic("hello packet timeout or secure boot fail");
++		pr_err("hello packet timeout or secure boot fail (panic suppressed)\n");
++		return -EINVAL;
+ 	default:
+ 		return -EINVAL;
+ 	};
+
+--- a/drivers/mhi/mhi.h
++++ b/drivers/mhi/mhi.h
+@@ -488,6 +490,8 @@ struct mhi_device_ctxt {
+ 	ktime_t m1_timeout;
+ 	struct delayed_work m3_work;
+ 	struct work_struct m0_work;
++	/* [FIX-FORCE-M0] 主机侧强制 M2→M0 恢复（modem 不应答唤醒时的兜底） */
++	struct work_struct force_m0_work;
+ 
+ 	struct workqueue_struct *work_queue;
+ 	mhi_chan_counters mhi_chan_cntr[MHI_MAX_CHANNELS];
+
+--- a/drivers/mhi/mhi_iface.c
++++ b/drivers/mhi/mhi_iface.c
+@@ -106,6 +106,119 @@ int mhi_probe(struct pci_dev *pcie_device,
+ 		return -ENOMEM;
+ 	}
+ 
++	/*
++	 * [MDM-bringup][FIX-BAR-FORCE] ★★ 绕开 PCI 核心，直接给 BAR 赋物理地址 ★★
++	 *
++	 * 完整因果（2026-10-04，k48~k57 逐步逼出来）：
++	 *   建链路径是 store_pcie(enable=2) → exynos_pcie_poweron() → dw_pcie_scan()
++	 *        → pci_common_init()          枚举出端点，**在这里触发 mhi_probe**
++	 *        → pci_assign_unassigned_resources()   资源是这之后才分的
++	 *   形成一个死锁：
++	 *     · probe 时没有父窗口 → pci_assign_resource() 返回 1，分不到地址
++	 *     · 等资源分好后，PCI 核心认为"BAR 已分配"→ 跳过 pci_update_resource()，
++	 *       于是端点 config 里 BAR 永远是 0xFFFFFFFF，从未被写进硬件
++	 *   而 mhi_init_pcie_device() 用 pci_resource_start() 取地址，只能得到 0，
++	 *   ioremap(0)==NULL → MHI 初始化失败 → /dev/mhi* 与 rmnet_mhi0 永不出现。
++	 *
++	 * 既然 PCI 资源树里的地址本身是对的（MEMWIN 已证实主窗口是
++	 * 0x18011000-0x1bfffffe，67MB 且空闲），就直接：
++	 *   a. 从端点向上找到那个 IORESOURCE_MEM 窗口
++	 *   b. 把窗口起始处的一段地址直接赋给 BAR0/BAR2（写进 resource[]）
++	 *   c. pci_update_resource() 把它编程进设备 config
++	 * 这样 pci_resource_start() 就能返回有效地址，后续 ioremap 自然成功。
++	 *
++	 * 注：这是本项目一系列 workaround 中的一个，拿到 /dev/mhi* 之后
++	 * 应当回头用"正确的枚举顺序"替代它。
++	 */
++	if (pcie_device->bus) {
++		struct resource *win = NULL;
++		struct pci_bus *b;
++		u32 probe_val = 0;
++		u64 base;
++		int bi;
++
++		for (b = pcie_device->bus; b && !win; b = b->parent) {
++			struct resource *r;
++			int i;
++			pci_bus_for_each_resource(b, r, i) {
++				if (r && (r->flags & IORESOURCE_MEM) &&
++				    r->start && r->end > r->start) {
++					win = r;
++					break;
++				}
++			}
++		}
++		if (win) {
++			/*
++			 * [MDM-bringup][FIX-BAR-BASE k66] ★★ 回到窗口起始地址 ★★
++			 *
++			 * k62~k65 为了验证"ioremap 失败是否与地址段有关"，把 base 依次
++			 * 改成过 0x18f11000 / PCI 资源地址 / 0x04000000。k66 已确认：
++			 * **ioremap 从来没有失败过** —— 之前所有"ioremap 返回 NULL"的
++			 * 结论，都是 %p 在 kptr_restrict=4 下被清成 0 造成的假象。
++			 * 所以那三次"换地址"的尝试全部无意义，这里改回 DTB ranges 声明的
++			 * 窗口起始地址（也正是 modem 期望 BAR0 所在的位置）。
++			 *
++			 * 注：不再设 IORESOURCE_MEM_64 / IORESOURCE_PREFETCH ——
++			 * 本板 PCIe 窗口完全在 32 位地址空间内，写成 64 位 BAR 会让
++			 * BAR1 位置变成高位保留字段，反而把 config 弄脏。
++			 */
++			base = win->start;
++			/* 先探测 BAR0 实际需要多大（写全 1 再读回） */
++			pci_write_config_dword(pcie_device, PCI_BASE_ADDRESS_0,
++					       0xffffffff);
++			pci_read_config_dword(pcie_device, PCI_BASE_ADDRESS_0,
++					      &probe_val);
++			mhi_log(MHI_MSG_INFO,
++				"MDM-bringup: FIX-BAR-FORCE window=0x%llx-0x%llx BAR0 size probe=0x%08x\n",
++				(unsigned long long)win->start,
++				(unsigned long long)win->end, probe_val);
++
++			/*
++			 * [MDM-bringup][FIX-BAR-NO64 k66] 只处理 BAR0，且**不**设 64 位标志。
++			 *
++			 * k58~k65 这里循环处理 resource[0]/[1] 并统一加
++			 * IORESOURCE_MEM | IORESOURCE_PREFETCH | IORESOURCE_MEM_64。
++			 * 于是 pci_update_resource() 把 resource[1] 的 start(0x18012000)
++			 * 当**高 32 位**写进 BAR1 位置(offset 0x14)，config 里就出现了
++			 * BAR0=0x18011004 / BAR1=0x18012000 这种"看着像 64 位 BAR"的值
++			 * —— 第 5~7 轮把 BAR1 当成高位拼出 0x1801200018011000 的 bug
++			 * 就是这么来的。
++			 *
++			 * 本板整个 PCIe 窗口（0x18011000-0x1bfffffe）都在 32 位地址空间
++			 * 内，BAR0 就应该是普通 32 位 MEM BAR。BAR1 位置是保留位，不要碰。
++			 * （MHI 也从不使用 bar2_base，见 drivers/mhi/ 全树引用。）
++			 */
++			{
++				struct resource *r = &pcie_device->resource[0];
++				if (!(r->start && r->parent)) {
++					base = (base + 0xfff) & ~0xfffULL;
++					r->start = base;
++					r->end   = base + 0xfff;
++					r->flags = IORESOURCE_MEM;
++					r->name  = "mhi";
++					pci_update_resource(pcie_device, 0);
++					pci_read_config_dword(pcie_device,
++						PCI_BASE_ADDRESS_0, &probe_val);
++					mhi_log(MHI_MSG_INFO,
++						"MDM-bringup: BAR0 = 0x%llx-0x%llx cfg=0x%08x %s\n",
++						(unsigned long long)r->start,
++						(unsigned long long)r->end,
++						probe_val,
++						(probe_val == 0xffffffff) ? "(写入失败!)" : "(OK)");
++				} else {
++					mhi_log(MHI_MSG_INFO,
++						"MDM-bringup: FIX-BAR-FORCE BAR0 已有资源 0x%llx-0x%llx，跳过\n",
++						(unsigned long long)r->start,
++						(unsigned long long)r->end);
++				}
++			}
++		} else {
++			mhi_log(MHI_MSG_ERROR,
++				"MDM-bringup: FIX-BAR-FORCE 找不到可用的 MEM 窗口\n");
++		}
++	}
++
+ 	mhi_devices.nr_of_devices++;
+ 	pcie_device->dev.of_node = dt_node;
+ 	mhi_pcie_dev->pcie_device = pcie_device;
+
+--- a/drivers/mhi/mhi_macros.h
++++ b/drivers/mhi/mhi_macros.h
+@@ -86,6 +86,20 @@
+ 		MHI_DATA_SEG_WINDOW_END_ADDR)))
+ 
+ #define MHI_HW_INTMOD_VAL_MS 2
++
++/*
++ * [FIX-WAKE-M2] 低功耗状态下是否需要唤醒设备才能响门铃。
++ *
++ * 背景：设备空闲会走 M0→M1→M2。原代码在 M2 下既不唤醒也不响门铃，
++ * 导致发包时包只躺在 TX 环里、modem 毫不知情（详见 mhi_main.c 注释）。
++ * M0/M1 可直接响门铃；M2/M3（或 M3 已排队）必须先唤醒回 M0，
++ * 唤醒后 process_M0_transition() 会 ring_all_chan_dbs() 补推积压的包。
++ */
++#define MHI_WAKE_NEEDED(_MHI_DEV_CTXT) \
++	((_MHI_DEV_CTXT)->flags.pending_M3 || \
++	 MHI_STATE_M2 == (_MHI_DEV_CTXT)->mhi_state || \
++	 MHI_STATE_M3 == (_MHI_DEV_CTXT)->mhi_state)
++
+ /* Timeout Values */
+ #define MHI_READY_STATUS_TIMEOUT_MS 500
+ #define MHI_THREAD_SLEEP_TIMEOUT_MS 20
+
+--- a/drivers/mhi/mhi_main.c
++++ b/drivers/mhi/mhi_main.c
+@@ -38,24 +38,115 @@ int mhi_init_pcie_device(mhi_pcie_dev_info *mhi_pcie_dev)
+ 
+ 	mhi_log(MHI_MSG_INFO, "Successfully enabled pcie device.\n");
+ 
+-	mhi_pcie_dev->core.bar0_base =
+-		ioremap_nocache(pci_resource_start(pcie_device, 0),
+-			pci_resource_len(pcie_device, 0));
+-	mhi_pcie_dev->core.bar0_end = mhi_pcie_dev->core.bar0_base +
+-		pci_resource_len(pcie_device, 0);
+-	mhi_pcie_dev->core.bar2_base =
+-		ioremap_nocache(pci_resource_start(pcie_device, 2),
+-			pci_resource_len(pcie_device, 2));
+-	mhi_pcie_dev->core.bar2_end = mhi_pcie_dev->core.bar2_base +
+-		pci_resource_len(pcie_device, 2);
++	/*
++	 * [MDM-bringup][FIX-BAR-MAP] ★★ 用 config 里的物理地址直接映射 ★★
++	 *
++	 * 演进过程（2026-10-04，k50~k60）：
++	 *   · 建链顺序导致 mhi_probe 跑在 BAR 资源分配之前 → resource[].start == 0
++	 *   · 之后 PCI 核心又认为"BAR 已分配"→ 从不把地址写进设备 config
++	 *   · FIX-BAR-FORCE 手工把地址写进去了：cfg readback=0x18011004 ✓
++	 *   · 但 pci_enable_device() 之后 resource[] 又归零
++	 *   · k60 试过"从 config 拼 64 位地址"，**拼错了**：
++	 *       cfg0=0x18011004, cfg1=0x18012000
++	 *       → phys=0x1801200018011000  （把 BAR1 位置当成了高 32 位）
++	 *     原因：BAR1 位置在 64 位 BAR 里是**保留位**，读回的是我
++	 *     FIX-BAR-FORCE 误当第二个 BAR 写进去的 0x18012000，不是高位。
++	 *
++	 * 正解：本板的 PCIe 内存窗口在 32 位地址空间内（0x18011000 起），
++	 * 所以**只用 cfg0 的低 32 位**（清掉低 4 位标志），不拼 64 位。
++	 */
++	{
++		u32 c0 = 0, c2 = 0;
++		resource_size_t phys0, phys2;
++
++		pci_read_config_dword(pcie_device, PCI_BASE_ADDRESS_0, &c0);
++		pci_read_config_dword(pcie_device, PCI_BASE_ADDRESS_2, &c2);
++		phys0 = (resource_size_t)(c0 & PCI_BASE_ADDRESS_MEM_MASK);
++		phys2 = (resource_size_t)(c2 & PCI_BASE_ADDRESS_MEM_MASK);
++
++		/*
++		 * [MDM-bringup][FIX-BAR-SRC k66] ★ 以 config 里的 BAR 为唯一权威来源 ★
++		 *
++		 * k63 曾经"优先用 PCI 核心分配的地址"（/proc/iomem 里的
++		 * 0x01000000-0x01000fff : mhi），那是**错的**：
++		 * 本板 DTB 给 pcie0 的 outbound 窗口是 0x18011000-0x1bfffffe，
++		 * DWC 的 iATU 只会把这一段 CPU 地址翻译成 PCIe 事务；PCI 核心由于
++		 * 枚举顺序问题把资源分到了窗口外的 0x01000000，那个地址**根本到不了
++		 * modem**。而 config 里的 BAR（0x18011000）是 FIX-BAR-FORCE 用
++		 * pci_update_resource() 按 ranges 正式编程进去的，才是对的。
++		 *
++		 * 所以：只用 config 里的值；PCI 资源地址仅作为 config 读不到时的兜底。
++		 */
++		if (!phys0 && pci_resource_start(pcie_device, 0))
++			phys0 = pci_resource_start(pcie_device, 0);
++		if (!phys2 && pci_resource_start(pcie_device, 2))
++			phys2 = pci_resource_start(pcie_device, 2);
++
++		mhi_log(MHI_MSG_INFO,
++			"MDM-bringup: BAR cfg=0x%08x/0x%08x -> phys0=0x%llx phys2=0x%llx pcires0=0x%llx\n",
++			c0, c2,
++			(unsigned long long)phys0, (unsigned long long)phys2,
++			(unsigned long long)pci_resource_start(pcie_device, 0));
++
++		/* 合理性检查：必须落在本板 PCIe 内存窗口 0x18011000-0x1bfffffe 内 */
++		if (phys0 >= 0x18011000ULL && phys0 <= 0x1bfffffeULL) {
++			void __iomem *v;
++
++			/*
++			 * [MDM-bringup][FIX-KPTR k66] ★ 必须用局部变量接住返回值，
++			 * 并用 %lx 打印（**不能**用 %p）。
++			 *
++			 * 本内核 `lib/vsprintf.c` 在 kptr_restrict==4（三星默认值，
++			 * /proc/sys/kernel/kptr_restrict 实测为 4）时：
++			 *     default: if (!kptr_restrict_always_cleanse_pointers()) break;
++			 *              ／＊ fallthrough ＊／
++			 *     case 'K': ... case 4: ptr = NULL; break;
++			 * 于是 **任何非 NULL 的 %p / %pK 都会被打印成 0**
++			 * （16 个 0）。第 5~7 轮之所以误判成 "ioremap 返回 NULL"，
++			 * 就是这个假象造成的 —— 实际上映射是成功的。
++			 */
++			v = ioremap_nocache(phys0, 0x1000);
++			mhi_pcie_dev->core.bar0_base = v;
++			mhi_pcie_dev->core.bar0_end = v + 0x1000;
++			mhi_log(MHI_MSG_INFO,
++				"MDM-bringup: BAR0 phys=0x%llx -> virt=0x%lx\n",
++				(unsigned long long)phys0, (unsigned long)v);
++		} else {
++			mhi_log(MHI_MSG_ERROR,
++				"MDM-bringup: FIX-BAR-MAP BAR0 phys=0x%llx 不在窗口内，放弃\n",
++				(unsigned long long)phys0);
++		}
++		if (phys2 >= 0x01000000ULL && phys2 < 0x20000000ULL) {
++			mhi_pcie_dev->core.bar2_base =
++				ioremap_nocache(phys2, 0x1000);
++			mhi_pcie_dev->core.bar2_end =
++				mhi_pcie_dev->core.bar2_base + 0x1000;
++		}
++	}
++	/* 兜底：config 读不到就回到 PCI 资源方式 */
++	if (!mhi_pcie_dev->core.bar0_base)
++		mhi_pcie_dev->core.bar0_base =
++			ioremap_nocache(pci_resource_start(pcie_device, 0),
++					pci_resource_len(pcie_device, 0));
++	if (!mhi_pcie_dev->core.bar2_base)
++		mhi_pcie_dev->core.bar2_base =
++			ioremap_nocache(pci_resource_start(pcie_device, 2),
++					pci_resource_len(pcie_device, 2));
++	if (!mhi_pcie_dev->core.bar0_end)
++		mhi_pcie_dev->core.bar0_end = mhi_pcie_dev->core.bar0_base +
++			pci_resource_len(pcie_device, 0);
++	if (!mhi_pcie_dev->core.bar2_end)
++		mhi_pcie_dev->core.bar2_end = mhi_pcie_dev->core.bar2_base +
++			pci_resource_len(pcie_device, 2);
+ 
+ 	if (0 == mhi_pcie_dev->core.bar0_base) {
+ 		mhi_log(MHI_MSG_ERROR,
+-			"Failed to register for pcie resources\n");
++			"Failed to register for pcie resources (bar0_base=0)\n");
+ 		goto mhi_pcie_read_ep_config_err;
+ 	}
+ 
+-	mhi_log(MHI_MSG_INFO, "Device BAR0 address is at 0x%p\n",
++	mhi_log(MHI_MSG_INFO, "Device BAR0 address is at 0x%lx (0x%px)\n",
++			(unsigned long)mhi_pcie_dev->core.bar0_base,
+ 			mhi_pcie_dev->core.bar0_base);
+ 	ret_val = pci_request_region(pcie_device, 0, mhi_pcie_driver.name);
+ 	if (ret_val)
+@@ -443,6 +534,49 @@ error:
+ 	return ret_val;
+ }
+ 
++/*
++ * [FIX-FORCE-M0] 主机侧强制从 M2 恢复到 M0。
++ *
++ * 为什么必须"强制"：实测（k82，2026-10-05 00:04）设备空闲后停在 M2，
++ * 我们按 MHI 协议拉 device_wake GPIO 请它出来，但 **modem 全程不响应**：
++ *     [mhi_initiate_m3] Entered MHI state 4, Pending M0 0 Pending M3 0
++ *     [mhi_initiate_m3] Triggering wake out of M2
++ *     [mhi_initiate_m3] MDM failed to come out of M2.   ← 2s 超时
++ *     [delayed_m3] Call mhi_initiate_m3 again after 500 ms, retry 1..8 （8 次全败）
++ * 而 mhi_initiate_m3() 的 M2 分支只会 wait_event（等 modem 自己发
++ * state-change event 回 M0），主机不主动推进 → 死锁：
++ * 主机等 modem 醒来，modem 等主机给数据（门铃），谁也不动。
++ *
++ * process_M0_transition() 本就支持从 M2 恢复（mhi_states.c:308，有 m2_m0
++ * 计数器），并且恢复后会 ring_all_chan_dbs() 把积压的包补推门铃。
++ * 所以这里不再空等 modem 应答，直接把 STATE_TRANSITION_M0 投给状态机。
++ *
++ * 用 workqueue 而非在 mhi_notify_device() 里直接投递：那里持着
++ * db_write_lock 自旋锁，不宜在其中做唤醒/排队动作。
++ */
++void mhi_force_m0_work(struct work_struct *work)
++{
++	mhi_device_ctxt *mhi_dev_ctxt =
++		container_of(work, mhi_device_ctxt, force_m0_work);
++
++	mhi_dev_ctxt->flags.force_m0_queued = 0;
++
++	pr_err("[MDM-DIAG] FORCE-M0 enter: st=%d pM3=%d acks=%d\n",
++	       mhi_dev_ctxt->mhi_state, mhi_dev_ctxt->flags.pending_M3,
++	       atomic_read(&mhi_dev_ctxt->counters.outbound_acks));
++
++	/*
++	 * 清掉可能遗留的 pending_M3：mhi_initiate_m3() 在 M2 唤醒超时后
++	 * 把它置 1 却没清，会一直让 mhi_notify_device() 走唤醒分支。
++	 */
++	mhi_dev_ctxt->flags.pending_M3 = 0;
++
++	/* 直接驱动主机侧 M0 转换（内部会 ring_all_chan_dbs 补推积压包） */
++	mhi_init_state_transition(mhi_dev_ctxt, STATE_TRANSITION_M0);
++
++	pr_err("[MDM-DIAG] FORCE-M0 done: st=%d\n", mhi_dev_ctxt->mhi_state);
++}
++
+ MHI_STATUS mhi_notify_device(mhi_device_ctxt *mhi_dev_ctxt, u32 chan)
+ {
+ 	unsigned long flags = 0;
+@@ -470,13 +604,63 @@ MHI_STATUS mhi_notify_device(mhi_device_ctxt *mhi_dev_ctxt, u32 chan)
+ 					mhi_dev_ctxt->channel_db_addr,
+ 					chan, db_value);
+ 		}
++		/*
++		 * [MDM-DIAG][DIAG-DB] 门铃到底有没有响给 modem？
++		 * 只在数据通道(100/101)上打印，避免刷爆 dmesg。
++		 * db_value = 我们告知 modem 的 TRB 写指针物理地址，
++		 * wp         = 影子上下文里的写指针虚拟地址；
++		 * 两者偏移应随包递增。
++		 */
++		if (IS_HARDWARE_CHANNEL(chan)) {
++			static u32 db_cnt;
++			if ((db_cnt++ % 4) == 0)
++				pr_err("[MDM-DIAG] DB chan=%u st=%d cs=%d db=0x%llx wp=%lx\n",
++				       chan, mhi_dev_ctxt->mhi_state,
++				       chan_ctxt->mhi_chan_state,
++				       (unsigned long long)db_value,
++				       (unsigned long)(uintptr_t)
++				       mhi_dev_ctxt->mhi_local_chan_ctxt[chan].wp);
++		}
+ 	} else {
+ 		mhi_log(MHI_MSG_VERBOSE,
+ 			"Triggering wakeup due to pending data MHI state %d, Chan state %d, Pending M3 %d\n",
+ 			mhi_dev_ctxt->mhi_state, chan_ctxt->mhi_chan_state, mhi_dev_ctxt->flags.pending_M3);
+-		if (mhi_dev_ctxt->flags.pending_M3 ||
+-				mhi_dev_ctxt->mhi_state == MHI_STATE_M3) {
+-			mhi_wake_dev_from_m3(mhi_dev_ctxt);
++		/*
++		 * [FIX-WAKE-M2] ★★★ 数据面根因修复 ★★★
++		 *
++		 * 实测（k81，2026-10-05 23:57）：设备空闲后走
++		 *   M0 → M1 → M2（`Allowing transition to M2`），
++		 * 此时我们 ip link up + ping：
++		 *   [mhi_notify_device] Triggering wakeup due to pending data
++		 *                        MHI state 4, Chan state 2, Pending M3 0
++		 * 旧条件只认 pending_M3 / M3，**M2 不唤醒也不响门铃**，
++		 * 于是包全部躺在 TX 环里（tx_buffers.qlen 只增不减），
++		 * modem 根本不知道有数据 → Pending Acks 只涨不还
++		 * → tx_packets 恒 0 → 21s 后 modem 判主机失联 → errfatal。
++		 *
++		 * process_M0_transition() 本就支持 M2→M0（mhi_states.c:308，
++		 * 有 m2_m0 计数器），且唤醒后会 ring_all_chan_dbs() 把积压的
++		 * 包补推门铃。所以这里只需把 M2 纳入唤醒条件。
++		 */
++		if (MHI_WAKE_NEEDED(mhi_dev_ctxt)) {
++			/*
++			 * [FIX-FORCE-M0] 不再空等 modem 应答唤醒（实测它不应答，
++			 * 见 mhi_force_m0_work() 注释），改为排队一次主机侧
++			 * 强制 M0 恢复。force_m0_queued 防重复投递。
++			 */
++			pr_err("[MDM-DIAG] WAKE-M2 chan=%u st=%d cs=%d pM3=%d\n",
++			       chan, mhi_dev_ctxt->mhi_state,
++			       chan_ctxt->mhi_chan_state,
++			       mhi_dev_ctxt->flags.pending_M3);
++			if (!mhi_dev_ctxt->flags.force_m0_queued) {
++				mhi_dev_ctxt->flags.force_m0_queued = 1;
++				if (!queue_work(mhi_dev_ctxt->work_queue,
++						&mhi_dev_ctxt->force_m0_work)) {
++					mhi_dev_ctxt->flags.force_m0_queued = 0;
++					mhi_log(MHI_MSG_CRITICAL,
++						"Failed to queue force-M0 work\n");
++				}
++			}
+ 		}
+ 	}
+ 	spin_unlock_irqrestore(&mhi_dev_ctxt->db_write_lock[chan], flags);
+
+--- a/drivers/mhi/mhi_pm.c
++++ b/drivers/mhi/mhi_pm.c
+@@ -117,8 +117,54 @@ enum hrtimer_restart mhi_initiate_M1(struct hrtimer *timer)
+ 			m1_timer);
+ 	write_lock_irqsave(&mhi_dev_ctxt->xfer_lock, flags);
+ 
+-	/* We will allow M1 if no data is pending, the current
+-	 * state is M0 and no M3 transition is pending */
++	/*
++	 * [MDM-bringup][DIAG-M1CB] ★ 无条件打印：确认这个 hrtimer 回调到底有没有跑。
++	 * 实测（2026-10-04 23:06）M1 定时器被 arm 了两次（返回 0 = 成功），
++	 * 但 dmesg 里**没有任何** M1/M2 相关输出 —— 于是"回调没跑"还是
++	 * "跑了但守卫条件没过"分不清。这条打印把它一刀切开：
++	 *   · 看不到这条 → hrtimer 根本没触发（问题在 hrtimer_start 参数）
++	 *   · 看到这条   → 回调跑了，看后面 4 个条件哪个不满足
++	 * 用 pr_err（KERN_ERR=3 < loglevel 4）保证一定进 dmesg。
++	 */
++	{
++		static u32 m1cb_cnt;
++		if ((m1cb_cnt++ % 50) == 0)
++			pr_err("[MDM-DIAG] M1CB enter#%u: st=%d dp=%d pM3=%d init=%d acks=%d\n",
++			       m1cb_cnt, mhi_dev_ctxt->mhi_state,
++			       atomic_read(&mhi_dev_ctxt->flags.data_pending),
++			       mhi_dev_ctxt->flags.pending_M3,
++			       mhi_dev_ctxt->flags.mhi_initialized,
++			       atomic_read(&mhi_dev_ctxt->counters.outbound_acks));
++	}
++
++	/*
++	 * [FIX-NO-LPM] ★★★ 数据面最后一环：干脆不进入低功耗 ★★★
++	 *
++	 * 实测链（k81→k83，2026-10-05）：
++	 *   · 主机在 M1 转换里写 MHICTRL=M2 **命令 modem 进 M2**
++	 *     （mhi_states.c:466-471 "Allowing transition to M2"）
++	 *   · modem 一进 M2 就**彻底静默**：此后不再产生任何事件/命令完成/RX
++	 *   · 主机即使把状态强行拉回 M0 并成功写入门铃（k83 实测 DB 0→39、
++	 *     chan=100 TX 门铃实响 4 次），modem 依然毫无反应
++	 *     → 20.4 秒后 errfatal + CP Crash
++	 *
++	 * 也就是说：**这个 modem 在 M2 里出不来**，只要进去一次，数据面就死。
++	 * 既然低功耗这条路走不通，最省事的办法就是不进 —— 保持 M0，
++	 * modem 就不会沉睡，门铃和完成回调才有机会工作。
++	 *
++	 * 用现成的 flags.force_m0_queued 作开关（它本来只用于 M2 强制恢复的
++	 * 去重，这里复用为"抑制低功耗"标记）：置 1 时跳过 M0→M1。
++	 * 由 /sys/module/mhi_sys/parameters/ 下的 no_lpm 参数控制。
++	 */
++	/*
++	 * [FIX-M1-NO-M2] 见 mhi_states.c process_M1_transition() 的说明：
++	 *
++	 * k84 曾在这里直接 `goto` 跳过整个 M1 进入（mhi_no_lpm=1），结果
++	 * modem 收不到主机的 M1 握手信号，升级为**系统级复位**（整机重启）。
++	 * 所以这里**不再拦截 M1**：M1 照常进入（满足握手），
++	 * 由 process_M1_transition() 负责"跳过 M2 寄存器写入"，
++	 * 让主机停在 M1 —— M1 仍在门铃守卫允许范围内。
++	 */
+ 	if ((0 == atomic_read(&mhi_dev_ctxt->flags.data_pending)) &&
+ 			(MHI_STATE_M1 == mhi_dev_ctxt->mhi_state ||
+ 			 MHI_STATE_M0 == mhi_dev_ctxt->mhi_state) &&
+@@ -128,11 +174,35 @@ enum hrtimer_restart mhi_initiate_M1(struct hrtimer *timer)
+ 		mhi_dev_ctxt->mhi_state = MHI_STATE_M1;
+ 		ret_val = mhi_deassert_device_wake(mhi_dev_ctxt);
+ 		mhi_dev_ctxt->counters.m0_m1++;
++		/*
++		 * [MDM-bringup][FIX-M1-QUEUE] ★★★ 关键补丁 ★★★
++		 *
++		 * 实测（k77，2026-10-05 23:16）：M1 定时器**每 100ms 正常触发**，
++		 * mhi_state 被置成 M1(3) 并 RESTART（dmesg 里 M1CB enter 每 100ms 一条，
++		 * st=3 dp=0 pM3=0 init=1 acks=0 —— 守卫条件全部满足）。
++		 * **但状态机工作项从来没被投递过**：dmesg 里完全没有
++		 * `process_M1_transition` / `Allowing transition to M2` /
++		 * `Transitioning to 3`。
++		 *
++		 * 原因：原代码只改 mhi_state 变量 + 拉 wake GPIO，
++		 * **从不调用 mhi_init_state_transition()**，而
++		 * process_M1_transition() 是由状态机线程从 work queue 里取出来执行的。
++		 * 于是 M0→M1→M2→M3 的低功耗循环**永远走不起来**，
++		 * modem 看到的只是"主机把 wake 拉低了但什么都不做"，
++		 * 20.5 秒后判定主机失联 → errfatal。
++		 *
++		 * 修法：进入 M1 时把 M1 状态转换投进队列。
++		 * mhi_init_state_transition() 只做 spin_lock + 环形缓冲写入 + 
++		 * wake_up_interruptible（见 mhi_states.c:135-160），
++		 * 在 hrtimer 回调（hardirq 上下文）里调用是安全的。
++		 */
++		mhi_init_state_transition(mhi_dev_ctxt, STATE_TRANSITION_M1);
+ 		if (ret_val)
+ 			mhi_log(MHI_MSG_ERROR | MHI_DBG_POWER,
+ 					"Could not set DEVICE WAKE GPIO LOW\n");
+ 	}
+ 	write_unlock_irqrestore(&mhi_dev_ctxt->xfer_lock, flags);
++
+ 	if (mhi_dev_ctxt->mhi_state == MHI_STATE_M0 ||
+ 			mhi_dev_ctxt->mhi_state == MHI_STATE_M1 ||
+ 			mhi_dev_ctxt->mhi_state == MHI_STATE_READY) {
+@@ -141,6 +211,7 @@ enum hrtimer_restart mhi_initiate_M1(struct hrtimer *timer)
+ 		hrtimer_forward(timer, curr_time, timer_inc);
+ 		return HRTIMER_RESTART;
+ 	}
++	pr_err("[MDM-DIAG] M1CB NORESTART: st=%d\n", mhi_dev_ctxt->mhi_state);
+ 	return HRTIMER_NORESTART;
+ }
+
+--- a/drivers/mhi/mhi_ssr.c
++++ b/drivers/mhi/mhi_ssr.c
+@@ -113,12 +113,46 @@ void mhi_link_state_cb(struct exynos_pcie_notify *notify)
+ 		mhi_log(MHI_MSG_CRITICAL,
+ 			"Received MSM_PCIE_EVENT_LINKUP\n");
+ 		if (0 == mhi_pcie_dev->link_up_cntr) {
++			int sret;
+ 			mhi_log(MHI_MSG_INFO,
+ 				"Initializing MHI for the first time\n");
+-				mhi_startup_thread(mhi_pcie_dev);
+-				mhi_dev_ctxt = mhi_pcie_dev->mhi_ctxt;
+-				pci_set_master(mhi_pcie_dev->pcie_device);
+-				init_mhi_base_state(mhi_dev_ctxt);
++			/*
++			 * [MDM-bringup][FIX-NULLCTXT] ★★ 必须检查返回值 ★★
++			 *
++			 * 原代码是：
++			 *     mhi_startup_thread(mhi_pcie_dev);      // 返回值直接丢掉
++			 *     mhi_dev_ctxt = mhi_pcie_dev->mhi_ctxt;
++			 *     init_mhi_base_state(mhi_dev_ctxt);     // 拿空指针就用
++			 *
++			 * 而 mhi_startup_thread() 里只要
++			 *     mhi_init_pcie_device()  /  mhi_init_device_ctxt()
++			 * 任一失败，它就走 goto 把 mhi_ctxt 清成 NULL 然后返回。
++			 * 于是 init_mhi_base_state() → mhi_assert_device_wake()
++			 * 直接解引用 NULL+0x30 → **内核 panic → 整机重启**。
++			 *
++			 * 2026-10-04 实测栈（/proc/last_kmsg）：
++			 *   store_pcie: notify MHI EXYNOS_PCIE_EVENT_LINKUP(ch0)
++			 *   [mhi_link_state_cb] Initializing MHI for the first time
++			 *   [mhi_init_pcie_device] Device BAR0 address is at 0x0000000000000000
++			 *   [mhi_init_device_ctxt] Failed to initialize ctrl seg
++			 *   [mhi_startup_thread] Failed to initialize main MHI ctxt ret 1
++			 *   Unable to handle kernel NULL pointer dereference at virtual address 00000030
++			 *   PC is at mhi_assert_device_wake+0x6c/0x94
++			 *   LR is at init_mhi_base_state+0x1c/0x10c
++			 *
++			 * 修法：失败就明确报错并返回，**不要**碰 mhi_ctxt、**不要**推进状态机。
++			 * 不递增 link_up_cntr，这样链路再 up 时还能重试一次。
++			 */
++			sret = mhi_startup_thread(mhi_pcie_dev);
++			mhi_dev_ctxt = mhi_pcie_dev->mhi_ctxt;
++			if (sret || NULL == mhi_dev_ctxt) {
++				mhi_log(MHI_MSG_CRITICAL,
++					"MDM-bringup: MHI init FAILED (ret=%d ctxt=%p) - skip state machine, will retry on next LINKUP\n",
++					sret, mhi_dev_ctxt);
++				return;
++			}
++			pci_set_master(mhi_pcie_dev->pcie_device);
++			init_mhi_base_state(mhi_dev_ctxt);
+ 		} else {
+ 			mhi_log(MHI_MSG_INFO,
+ 				"Received Link Up Callback\n");
+@@ -179,6 +213,18 @@ MHI_STATUS init_mhi_base_state(mhi_device_ctxt* mhi_dev_ctxt)
+ 	int r = 0;
+ 	MHI_STATUS ret_val = MHI_STATUS_SUCCESS;
+ 
++	/*
++	 * [MDM-bringup][FIX-NULLCTXT] 第二层保险。
++	 * 本函数的调用者应当已经判过空指针，但这里再挡一次——
++	 * 因为 mhi_assert_device_wake() 一解引用 NULL+0x30 就是内核 panic、
++	 * 整机重启、实验日志全丢，代价太高，不值得省这一行。
++	 */
++	if (NULL == mhi_dev_ctxt) {
++		mhi_log(MHI_MSG_CRITICAL,
++			"MDM-bringup: init_mhi_base_state() got NULL ctxt - refusing to deref\n");
++		return MHI_STATUS_ERROR;
++	}
++
+ 	mhi_assert_device_wake(mhi_dev_ctxt);
+ 	mhi_dev_ctxt->flags.link_up = 1;
+ 	r = mhi_set_bus_request(mhi_dev_ctxt, 1);
+
+--- a/drivers/mhi/mhi_states.c
++++ b/drivers/mhi/mhi_states.c
+@@ -16,6 +16,7 @@
+ extern void set_ap2mdm_errfatal(void);
+ extern int mdm_get_modem_status(void);
+ extern u32 m3_timer_val_ms;
++extern u32 mhi_force_m0_after_amss;
+ int mhi_state_change_thread(void *ctxt)
+ {
+ 	int r = 0;
+@@ -460,7 +461,26 @@ MHI_STATUS process_M1_transition(mhi_device_ctxt  *mhi_dev_ctxt,
+ 		return MHI_STATUS_ERROR;
+ 	}
+ 	write_lock_irqsave(&mhi_dev_ctxt->xfer_lock, flags);
+-	if (!mhi_dev_ctxt->flags.pending_M3) {
++	if (mhi_no_lpm) {
++		/*
++		 * [FIX-M1-NO-M2] ★★★ 数据面最后一环（k85）★★★
++		 *
++		 * k84 的教训：`mhi_no_lpm` 让主机**完全不进 M1** → modem 收不到
++		 * 主机的低功耗握手信号 → 升级为**系统级复位**（整机重启，
++		 * 实测 k84：测试中 AP 直接 reboot，测试日志被清零）。
++		 *
++		 * k83 的教训：正常进 M1 后紧接着写 `MHICTRL=M2` 命令 modem 进 M2
++		 * → modem 沉进 M2 再不出来 → 数据面必死。
++		 *
++		 * 所以取中点：**进 M1（满足握手）但永不写 M2 寄存器**，
++		 * 主机停在 M1。M1 仍在门铃守卫允许的范围内
++		 * （mhi_notify_device: `M0 || M1`），所以门铃能继续发。
++		 */
++		atomic_set(&mhi_dev_ctxt->flags.cp_m1_state, 0);
++		mhi_log(MHI_MSG_INFO,
++			"[FIX-M1-NO-M2] 停在 M1，跳过 M2 寄存器写入\n");
++		mhi_dev_ctxt->counters.m1_m2++;
++	} else if (!mhi_dev_ctxt->flags.pending_M3) {
+ 		atomic_set(&mhi_dev_ctxt->flags.cp_m1_state, 0);
+ 		mhi_dev_ctxt->mhi_state = MHI_STATE_M2;
+ 		mhi_log(MHI_MSG_INFO, "Allowing transition to M2\n");
+@@ -477,7 +497,23 @@ MHI_STATUS process_M1_transition(mhi_device_ctxt  *mhi_dev_ctxt,
+ 	ret_val  = mhi_set_bus_request(mhi_dev_ctxt, 0);
+ 	if (ret_val)
+ 		mhi_log(MHI_MSG_INFO, "Failed to update bus request\n");
+-	if (!atomic_cmpxchg(&mhi_dev_ctxt->flags.m3_work_enabled, 0, 1)) {
++	if (mhi_no_lpm) {
++		/*
++		 * [FIX-M1-NO-M2] 关键：**不能**排队 M3 延迟工作。
++		 *
++		 * 原逻辑在进入 M1 后 1 秒（m3_timer_val_ms=1000）排 `m3_work`
++		 * → delayed_m3() → mhi_initiate_m3() → 写 MHI_STATE_M3
++		 * → 把刚停在 M1 的主机又推进更深的 M3 低功耗态，
++		 * 本修复会被整个绕过。
++		 *
++		 * 既然实测 modem 一沉入低功耗就出不来（k83 进 M2 即静默、
++		 * k84 完全不进则整机复位），这里就停在 M1 不动：
++		 * M1 既满足了 modem 要求的握手，又仍在门铃守卫
++		 * （mhi_notify_device: `M0 || M1`）允许范围内。
++		 */
++		mhi_log(MHI_MSG_INFO,
++			"[FIX-M1-NO-M2] 停在 M1，不排队 M3 延迟工作\n");
++	} else if (!atomic_cmpxchg(&mhi_dev_ctxt->flags.m3_work_enabled, 0, 1)) {
+ 		mhi_log(MHI_MSG_INFO, "Starting M3 deferred work\n");
+ 		ret_val = queue_delayed_work(mhi_dev_ctxt->work_queue,
+ 				     &mhi_dev_ctxt->m3_work,
+@@ -550,7 +586,20 @@ MHI_STATUS process_RESET_transition(mhi_device_ctxt *mhi_dev_ctxt,
+ 	mhi_dev_ctxt->counters.mhi_reset_cntr++;
+ 
+ 	if (mhi_dev_ctxt->counters.mhi_reset_cntr >= 10) {
+-		panic("CP Crash: need CP dump");
++		/*
++		 * [MDM-bringup][NO-PANIC] 原为 panic("CP Crash: need CP dump")。
++		 *
++		 * 在生产机上 panic 是"收集 CP dump"的手段，但在本项目的移植调试阶段
++		 * 它有百害而无一利：MHI 只要在 RESET 态重试 10 次就整机重启，
++		 * 既拿不到日志、又打断实验（而 CP 真崩了的话，esoc/SSR 那条路
++		 * 本来就会去做恢复，不差这一条）。
++		 *
++		 * 改成"只报错、计数器归零继续重试"，让实验能继续观察下去。
++		 */
++		mhi_log(MHI_MSG_CRITICAL,
++			"MDM-bringup: MHI stuck in RESET for %u tries (panic suppressed, keep retrying)\n",
++			mhi_dev_ctxt->counters.mhi_reset_cntr);
++		mhi_dev_ctxt->counters.mhi_reset_cntr = 0;
+ 	}
+ 	ret_val = mhi_test_for_device_ready(mhi_dev_ctxt);
+ 	switch (ret_val) {
+@@ -765,7 +820,47 @@ MHI_STATUS process_AMSS_transition(mhi_device_ctxt *mhi_dev_ctxt,
+ 					"Failed to probe MHI CORE clients, ret 0x%x \n",
+ 					ret_val);
+ 	}
++	/*
++	 * [MDM-bringup][FIX-AMSS-M0] ★★ AMSS 之后必须把低功耗心跳重新拉起来 ★★
++	 *
++	 * 完整的因果（2026-10-04 k70/k71 两轮实测逼出来）：
++	 *  1) M1 低功耗定时器只在 process_M0_transition()（本文件 :340）里被 arm，
++	 *     而那条路只在 state ∈ {READY,M2,M3} 时才走到。
++	 *  2) mhi_initiate_M1()（mhi_pm.c:110）只在 state ∈ {M0,M1,READY}
++	 *     **且** flags.data_pending == 0 时才 HRTIMER_RESTART，否则
++	 *     HRTIMER_NORESTART —— 定时器从此彻底停摆。
++	 *  3) 开机的状态序列是 READY → M0（arm）→ M1 → **M2** → AMSS：
++	 *     走到 M2 时定时器已经自停，AMSS 之后**没人再启动它**。
++	 *  4) 原厂流程靠 modem 自己发 WAKE（cp2ap_wake）把主机拉回 M0
++	 *     （process_WAKE_transition → mhi_initiate_m0）才恢复心跳；
++	 *     本机 modem 不发这个 WAKE，于是 MHI 完全静默，
++	 *     modem 等不到主机，约 20s 后拉 MDM2AP_ERRFATAL。
++	 *
++	 * 两个**必须**同时满足的条件（k70 就栽在第 2 条上）：
++	 *   a) 不能只调 mhi_initiate_m0()：它看到 state 已是 M0 就直接返回
++	 *      （"MHI state 2, done"），根本不去 arm 定时器 → 必须直接
++	 *      hrtimer_start()。
++	 *   b) 必须放在 atomic_dec(&data_pending) **之后**：放前面的话
++	 *      定时器 100ms 后触发时 data_pending 还没归零，守卫失败、
++	 *      NORESTART —— 定时器又会自己停掉。
++	 *
++	 * 放在这里（data_pending 已归零、state 仍是 M0）之后，定时器第一次
++	 * 触发就会把 state 推进到 M1 并 RESTART，心跳恢复正常。
++	 */
+ 	atomic_dec(&mhi_dev_ctxt->flags.data_pending);
++
++	if (mhi_force_m0_after_amss) {
++		mhi_log(MHI_MSG_INFO,
++			"FIX-AMSS-M0: re-arming M1 timer (state=%d pending=%d)\n",
++			mhi_dev_ctxt->mhi_state,
++			atomic_read(&mhi_dev_ctxt->flags.data_pending));
++		mhi_dev_ctxt->mhi_state = MHI_STATE_M0;
++		mhi_assert_device_wake(mhi_dev_ctxt);
++		hrtimer_start(&mhi_dev_ctxt->m1_timer,
++				mhi_dev_ctxt->m1_timeout,
++				HRTIMER_MODE_REL);
++	}
++
+ 	mhi_log(MHI_MSG_INFO, "Exited\n");
+ 	return MHI_STATUS_SUCCESS;
+ }
+
+--- a/drivers/mhi/mhi_sys.c
++++ b/drivers/mhi/mhi_sys.c
+@@ -26,6 +26,61 @@ u32 m3_timer_val_ms = 1000;
+ module_param(m3_timer_val_ms, uint, S_IRUGO | S_IWUSR);
+ MODULE_PARM_DESC(m3_timer_val_ms, "timer val");
+ 
++/*
++ * [MDM-bringup][FIX-AMSS-M0] ★★ AMSS 之后必须把低功耗心跳重新拉起来 ★★
++ *
++ * 现象：MHI 初始化走完 READY→M0→(M1)→(M2)→AMSS 之后，**主机侧就彻底安静了**
++ * （实测 20.6 秒内 dmesg 里没有任何 mhi 行），随后 modem 拉 MDM2AP_ERRFATAL。
++ *
++ * 原因：M1 低功耗定时器只在两处被启动，其中一处（也是开机后唯一那处）是
++ * process_M0_transition()（mhi_states.c:340）。而 mhi_initiate_M1()
++ * （mhi_pm.c:110）只在 state ∈ {M0,M1,READY} 时才 RESTART，否则返回
++ * HRTIMER_NORESTART 把定时器停掉。开机的状态序列是
++ *     ... → READY → M0（起定时器）→ M1 → **M2** → AMSS
++ * 走到 M2 时定时器已经自停，AMSS 之后**没有任何人再启动它**，于是
++ * M0/M1/M2/M3 心跳整个停摆，modem 等不到主机就不再等（~20s 后 errfatal）。
++ *
++ * 原厂流程里是 modem 自己发 WAKE（cp2ap_wake）把主机重新拉回 M0
++ * （process_WAKE_transition → mhi_initiate_m0），心跳才继续；
++ * 本机 modem 不发这个 WAKE，所以必须由主机自己补上。
++ *
++ * 默认 1（开启）。设为 0 可复现原始故障，便于对照。
++ */
++u32 mhi_force_m0_after_amss = 1;
++module_param(mhi_force_m0_after_amss, uint, S_IRUGO | S_IWUSR);
++MODULE_PARM_DESC(mhi_force_m0_after_amss,
++	"force M0 transition after AMSS so the M1 low-power timer is re-armed (default 1)");
++
++/*
++ * [FIX-M1-NO-M2] 抑制「进入 M2」—— 但**不**抑制进入 M1。
++ *
++ * 演进（k84 → k85，2026-10-05，两次实测的教训合起来）：
++ *   · k83：正常进 M1 后主机写 `MHICTRL=M2` 命令 modem 进 M2
++ *          → **modem 沉进 M2 再不出来**，主机强拉回 M0 + 成功写门铃
++ *            也无效，20.4s 后 errfatal。
++ *   · k84：为躲开 M2，直接跳过整个 M1（主机完全不发低功耗握手）
++ *          → **modem 升级为系统级复位，整机重启**（测试日志被清零）。
++ *
++ * 两次合起来的结论：**主机必须进 M1（modem 要求这个握手），
++ * 但绝不能进 M2（modem 进去就出不来）**。
++ *
++ * 所以本参数为 1 时：M1 照常进入，但 process_M1_transition()
++ * 跳过 M2 寄存器写入，主机停在 M1。
++ * M1 仍在门铃守卫允许范围内（mhi_notify_device: `M0 || M1`），
++ * 所以门铃能继续发出去。
++ *
++ * 默认 1。置 0 恢复原行为（进 M2）做对照。
++ * 运行时可写：echo 0 > /sys/module/mhi_sys/parameters/mhi_no_lpm
++ *
++ * ⚠️ 时序注意：AMSS 之后 M1 定时器每 100ms 触发，M1→M2 可能在
++ * 用户态来得及写 sysfs 之前就发生（实测 k83：55.14s 已进 M2，
++ * 而 MHI 用户态就绪在 55.6s），所以**必须靠默认值**生效。
++ */
++u32 mhi_no_lpm = 1;
++module_param(mhi_no_lpm, uint, S_IRUGO | S_IWUSR);
++MODULE_PARM_DESC(mhi_no_lpm,
++	"skip M2 entry while still doing the M1 handshake; 1 = stay in M1 (default 1)");
++
+ static ssize_t mhi_dbgfs_chan_read(struct file *fp, char __user *buf,
+ 		size_t count, loff_t *offp);
+ static ssize_t mhi_dbgfs_state_read(struct file *fp, char __user *buf,
+@@ -295,14 +350,24 @@ inline u64 mhi_get_memregion_len(mhi_meminfo *meminfo)
+ 
+ MHI_STATUS mhi_mallocmemregion(mhi_meminfo *meminfo, size_t size)
+ {
++	struct device *dev = &((mhi_devices.device_list[0]).pcie_device->dev);
++
+ 	meminfo->va_unaligned = (uintptr_t)dma_alloc_coherent(
+-			&((mhi_devices.device_list[0]).pcie_device->dev),
++			dev,
+ 			size,
+ 			(dma_addr_t *)&(meminfo->pa_unaligned),
+ 			GFP_DMA);
+ 	meminfo->va_aligned = meminfo->va_unaligned;
+ 	meminfo->pa_aligned = meminfo->pa_unaligned;
+ 	meminfo->size = size;
++
++	mhi_log(MHI_MSG_ERROR,
++		"[MDM-DIAG] ctrl-seg va=0x%lx pa=0x%llx %s\n",
++		(unsigned long)meminfo->va_unaligned,
++		(unsigned long long)meminfo->pa_unaligned,
++		((meminfo->pa_unaligned + size) >= MHI_DATA_SEG_WINDOW_END_ADDR)
++			? "WINDOW-FAIL" : "window-ok");
++
+ 	if ((meminfo->pa_unaligned + size) >= MHI_DATA_SEG_WINDOW_END_ADDR)
+ 		return MHI_STATUS_ERROR;
+
+--- a/drivers/mhi/mhi_uci.c
++++ b/drivers/mhi/mhi_uci.c
+@@ -200,11 +200,54 @@ static int mhi_uci_client_open(struct inode *mhi_inode,
+ 	}
+ 
+ 	if (1 == atomic_add_return(1, &uci_client_handle->ref_count)) {
+-		if (!uci_client_handle->dev_node_enabled) {
+-			ret_val = -EPERM;
+-			goto handle_alloc_err;
++		/*
++		 * [MDM-bringup][FIX-UCI-REOPEN] ★★ 重新打开时清掉 mhi_disabled ★★
++		 *
++		 * 实测（k75，2026-10-04 22:21）：modem 在 AMSS、MHI=23 个节点都在、
++		 * 通道也 open 成功了，但 `write(/dev/mhi_pipe_18)` 一律返回 -EIO。
++		 * 追到 mhi_uci.c:444：
++		 *     if (atomic_read(&mhi_uci_ctxt.mhi_disabled)) return -EIO;
++		 *
++		 * 而 `mhi_disabled` 只在两处被动：
++		 *   · 置 1：uci_xfer_cb() 的 MHI_CB_MHI_DISABLED（链路 down 时）
++		 *   · 清 0：uci_xfer_cb() 的 MHI_CB_MHI_ENABLED
++		 * 而 MHI_CB_MHI_ENABLED 只在 process_AMSS_transition() 的
++		 * **else 分支**（即 flags.mhi_clients_probed 已经为 1 时）才通知
++		 * （mhi_states.c:775）。**首次初始化走的是 if 分支，不发这个通知**。
++		 *
++		 * 于是：errfatal → LINK_DOWN 把 mhi_disabled 置 1 →
++		 *       之后即使链路重新 up、AMSS 重新走一遍，因为是首次初始化，
++		 *       走了 if 分支 → mhi_disabled **永远是 1** → QMI 写入永久 -EIO。
++		 *
++		 * 修法：既然能 open 成功（说明用户态已经拿到这个 client、链路是活的），
++		 * 就在这里把标志清掉，允许写。这是幂等的、且只影响 UCI 的写门禁。
++		 */
++		if (atomic_read(&mhi_uci_ctxt.mhi_disabled)) {
++			mhi_uci_log(UCI_DBG_ERROR,
++				"MDM-bringup: clearing stale mhi_disabled on client %d open\n",
++				iminor(mhi_inode));
++			atomic_set(&mhi_uci_ctxt.mhi_disabled, 0);
+ 		}
+ 
++		/*
++		 * [MDM-bringup][FIX-CTRLNODE] ★★ 放行 QMI 控制通道 ★★
++		 *
++		 * 原代码对未使能设备节点的 client（就是 QMI 控制通道
++		 * client 索引 9 = channel 18/19，mhi_uci.c:529-530 故意
++		 * 把 ctrl_chan_id/2 那个排除掉）直接返回 -EPERM。
++		 * 本机没有 qmuxd，于是**没有任何用户态进程**能碰 QMI 控制
++		 * 通道 → modem 起来后等不到 QMI 主机，约 20s 后拉 errfatal。
++		 *
++		 * 这次改动只是**放开权限**，不改任何协议逻辑：cdev 本来就
++		 * 已经 cdev_add 过（minor 9），只是 device_create 被跳过，
++		 * 所以 `mknod /dev/mhi_pipe_18 c 236 9` 就能打开。
++		 * 出参的 outbound_handle 在 probe 阶段也已经 mhi_open_channel
++		 * 打开并通过了（见 mhi_uci.c:539-548 的 ctrl_chan_id 分支）。
++		 */
++		mhi_uci_log(UCI_DBG_ERROR,
++			"MDM-bringup: client %d opened (ctrl node unblocked)\n",
++			iminor(mhi_inode));
++
+ 		uci_client_handle->uci_ctxt = &mhi_uci_ctxt;
+ 		ret_val = mhi_open_channel(&uci_client_handle->outbound_handle,
+ 				uci_client_handle->out_chan,
+@@ -446,9 +489,18 @@ static ssize_t mhi_uci_client_write(struct file *file,
+ 					get_free_trbs(uci_handle->outbound_handle) > 0,
+ 					msecs_to_jiffies(3*60*1000));
+ 			if((wait_ret == 0) && !uci_handle->outbound_handle->mhi_dev_ctxt->flags.stop_threads) {
++				/*
++				 * [MDM-bringup][NO-PANIC] 原为
++				 *   panic("CP Crash - mhi uci write timeout");
++				 * 设备刚起来、数据面还没通的时候这条必然触发（3 分钟超时），
++				 * 会把整机打重启、实验没法继续、日志也留不下。
++				 * 改成只报错并返回失败，由调用方决定怎么办。
++				 */
+ 				mhi_uci_log(UCI_DBG_ERROR,
+-					"mhi uci write timeout %d?\n", chan);
+-				panic("CP Crash - mhi uci write timeout");
++					"MDM-bringup: mhi uci write timeout chan %d (panic suppressed)\n",
++					chan);
++				mutex_unlock(&uci_handle->uci_ctxt->client_chan_lock[chan]);
++				return MHI_STATUS_ERROR;
+ 			}
+ 		}
+ 	}
+@@ -675,6 +727,14 @@ int mhi_uci_send_packet(mhi_client_handle **client_handle,
+ 				uci_handle->out_chan);
+ 		ret_val = mhi_queue_xfer(*client_handle, dma_addr,
+ 				data_to_insert_now, chain, eob);
++		/*
++		 * [MDM-bringup][DIAG-QMI] 确认 "写进去了" 与 "真的发出去了"。
++		 * 之前只有 shell 的 write() 返回值（=字节数），
++		 * 分不清是不是卡在 mhi_queue_xfer。
++		 */
++		pr_err("[MDM-DIAG] TX chan=%d avail=%d len=%d qret=%d\n",
++		       uci_handle->out_chan, (int)nr_avail_trbs,
++		       (int)data_to_insert_now, (int)ret_val);
+ 		if (0 != ret_val) {
+ 			goto error_queue;
+ 		} else {
+@@ -823,10 +883,36 @@ void uci_xfer_cb(mhi_cb_info *cb_info)
+ 				&mhi_uci_ctxt.client_handle_list[client_index];
+ 			if (chan_nr % 2) {
+ 				atomic_inc(&uci_handle->avail_pkts);
+-				mhi_uci_log(UCI_DBG_VERBOSE,
+-						"Received cb on chan %d, avail pkts: 0x%x\n",
+-						chan_nr,
+-						atomic_read(&uci_handle->avail_pkts));
++				/*
++				 * [MDM-bringup][DIAG-QMI] 把 modem 回来的字节直接打出来。
++				 * 原代码这里是 UCI_DBG_VERBOSE，默认级别看不到，
++				 * 于是"modem 有没有回包"这件事一直没法确认。
++				 */
++				{
++					/*
++					 * [MDM-bringup][FIX-QMIDIAG] ★ payload_buf 是**物理地址** ★
++					 * k73 第一版这里直接当指针解引用，MHI_EV_THREAD 立刻
++					 * "Unable to handle kernel paging request at 5f4b7000"
++					 * 整个内核 Oops、手机从 USB 掉线（靠 TWRP 救回来）。
++					 * 必须先 __va() 转成内核虚拟地址再读。
++					 * 另外：modem 在**偶**通道（如控制通道 18）也会回数据，
++					 * 所以这里不再用 chan_nr%2 过滤，只打印控制通道相关。
++					 */
++					if (chan_nr == 18 || chan_nr == 19 ||
++					    chan_nr == 14 || chan_nr == 15) {
++						const u8 *d = (const u8 *)
++							__va((phys_addr_t)result->payload_buf);
++						u32 n = result->bytes_xferd > 24 ?
++							24 : result->bytes_xferd;
++						u32 k;
++						char hx[80];
++						for (k = 0; k < n; ++k)
++							snprintf(hx + k * 3, 4, "%02x ", d[k]);
++						hx[n * 3] = 0;
++						pr_err("[MDM-DIAG] RX chan=%d len=%d %s\n",
++						       chan_nr, (int)result->bytes_xferd, hx);
++					}
++				}
+ 				wake_up(&uci_handle->read_wait_queue);
+ 			} else {
+ 				dma_unmap_single(&(mhi_uci_ctxt.mhi_uci_dev->dev),
+
+--- a/drivers/mhi/msm_rmnet_mhi.c
++++ b/drivers/mhi/msm_rmnet_mhi.c
+@@ -72,6 +72,18 @@ RMNET_DBG_LEVEL mhi_rmnet_ipc_log_lvl = RMNET_DBG_VERBOSE;
+ 
+ module_param(mhi_rmnet_msg_lvl , uint, S_IRUGO | S_IWUSR);
+ MODULE_PARM_DESC(mhi_rmnet_msg_lvl, "dbg lvl");
++/*
++ * [FIX-SW-CHAN] 数据通道选择：0 = 硬件 IP 通道(100/101，原行为)，
++ * 1 = 软件 IP 通道(34/35)。详见 rmnet_mhi_probe() 里的说明。
++ *
++ * 默认置 1（本轮判决性实验）：硬件通道已实测"门铃送达但 modem 不消费
++ * 且随后崩溃"，软件通道是本项目里唯一已验证可用的数据路径（QMI 走
++ * 软件通道，modem 全程正常 ACK）。置 0 可回退对照。
++ */
++u32 mhi_rmnet_sw_chan = 1;
++module_param(mhi_rmnet_sw_chan, uint, S_IRUGO | S_IWUSR);
++MODULE_PARM_DESC(mhi_rmnet_sw_chan,
++	"use SW IP channel (34/35) instead of HW IP channel (100/101); default 1");
+ module_param(mhi_rmnet_ipc_log_lvl, uint, S_IRUGO | S_IWUSR);
+ MODULE_PARM_DESC(mhi_rmnet_ipc_log_lvl, "dbg lvl");
+@@ -921,6 +933,19 @@ static int rmnet_mhi_xmit(struct sk_buff *skb, struct net_device *dev)
+ 	bool bounce_buffer_used = false;
+ 	struct sk_buff *old_skb;
+ 
++	/*
++	 * [MDM-DIAG][DIAG-TX-ENTRY] xmit 到底有没有被网络栈调用？
++	 * （若这一条不出现，说明包在协议层就被丢了，根本没到驱动）
++	 */
++	{
++		static u32 tx_entry_cnt;
++		if ((tx_entry_cnt++ % 8) == 0)
++			pr_err("[MDM-DIAG] TX-ENTRY #%u len=%d qlen=%u stop=%d\n",
++			       tx_entry_cnt, (int)skb->len,
++			       dev->tx_queue_len,
++			       netif_queue_stopped(dev) ? 1 : 0);
++	}
++
+ 	if(is_dns_packet((u8 *)(skb->data + 4)))
+ 	{
+ 		mhi_rmnet_log(RMNET_DBG_ERROR,"[TX] len %zu, type 0x%x\n",
+@@ -946,6 +971,15 @@ static int rmnet_mhi_xmit(struct sk_buff *skb, struct net_device *dev)
+ 			return NETDEV_TX_BUSY;
+ 	}
+ 
++	/*
++	 * [MDM-bringup][DIAG-RMNET-TX] 数据面为什么一个包都发不出去
++	 * （tx_packets 恒 0，且一动数据面 modem 就 errfatal）
++	 */
++	pr_err("[MDM-DIAG] RMNET-TX chan=%d len=%d dma=0x%llx validbuf=%d\n",
++	       rmnet_mhi_ptr->tx_channel, (int)skb->len,
++	       (unsigned long long)dma_addr,
++	       VALID_BUF(dma_addr, skb->len) ? 1 : 0);
++
+ 	if (!VALID_BUF(dma_addr, skb->len)) {
+ 		struct sk_buff *bounce_skb = 0;
+@@ -1012,6 +1046,20 @@ static int rmnet_mhi_xmit(struct sk_buff *skb, struct net_device *dev)
+ 
+ 	skb_queue_tail(&(rmnet_mhi_ptr->tx_buffers), skb);
+ 
++	/*
++	 * [MDM-DIAG][DIAG-TX-OK] 入队成功后的队列/积压状态。
++	 * tx_buffers.qlen 只增不减 = 完成回调从没回来过（tx_packets 恒 0 的直接证据）。
++	 */
++	{
++		static u32 tx_ok_cnt;
++		if ((tx_ok_cnt++ % 4) == 0)
++			pr_err("[MDM-DIAG] TX-OK #%u res=%d txq=%d ringfull=%d stop=%d\n",
++			       tx_ok_cnt, (int)res,
++			       skb_queue_len(&(rmnet_mhi_ptr->tx_buffers)),
++			       tx_ring_full_count[rmnet_mhi_ptr->dev_index],
++			       netif_queue_stopped(dev) ? 1 : 0);
++	}
++
+ 	dev->trans_start = jiffies;
+ 
+ 	if (bounce_buffer_used) {
+@@ -1217,10 +1265,40 @@ int rmnet_mhi_probe(struct platform_device *dev)
+ 			rmnet_mhi_ptr->allocation_flags = GFP_DMA;
+ 		}
+ 
+-		rmnet_mhi_ptr->tx_channel = MHI_CLIENT_IP_HW_0_OUT +
+-				(MHI_CLIENT_CHANNEL)(index * 2);
+-		rmnet_mhi_ptr->rx_channel = MHI_CLIENT_IP_HW_0_IN +
+-				(MHI_CLIENT_CHANNEL)((index * 2));
++		/*
++		 * [FIX-SW-CHAN] 数据通道可选：硬件 IP 通道(100/101) vs 软件 IP 通道(34/35)。
++		 *
++		 * 动机（2026-10-05 实测链）：低功耗路径已排干净（k86 实测主机停在
++		 * M1、无 M2/M3，门铃 DB 40 条、chan=100 TX 门铃 4 次全部送达硬件），
++		 * **但 modem 从不归还完成回调**，且在开始接收 TX 数据后 6 秒内静默
++		 * → 66s 报 errfatal。
++		 *
++		 * 硬件 IP 通道需要 modem 侧 IPA 硬件加速支持；而本项目里
++		 * 软件通道是**已验证可用**的（QMI 走 UCI 软件通道，modem 全程正常
++		 * ACK 所有 START_CHAN 命令）。所以"不通"很可能只是通道选错。
++		 *
++		 * 用模块参数 mhi_rmnet_sw_chan 切换（**默认 1 = 用软件 IP 通道**，
++		 * 见文件上方参数定义处的说明）。置 0 可回退到硬件通道做对照。
++		 * 运行时：echo 0 > /sys/module/msm_rmnet_mhi/parameters/mhi_rmnet_sw_chan
++		 * （注意：通道号在 probe 时确定，需在接口 up 之前设置，或重载模块）
++		 */
++		if (mhi_rmnet_sw_chan) {
++			rmnet_mhi_ptr->tx_channel = MHI_CLIENT_IP_SW_0_OUT +
++					(MHI_CLIENT_CHANNEL)(index * 2);
++			rmnet_mhi_ptr->rx_channel = MHI_CLIENT_IP_SW_0_IN +
++					(MHI_CLIENT_CHANNEL)(index * 2);
++			pr_err("[MDM-DIAG] SW-CHAN: tx_chan=%d rx_chan=%d\n",
++			       rmnet_mhi_ptr->tx_channel,
++			       rmnet_mhi_ptr->rx_channel);
++		} else {
++			rmnet_mhi_ptr->tx_channel = MHI_CLIENT_IP_HW_0_OUT +
++					(MHI_CLIENT_CHANNEL)(index * 2);
++			rmnet_mhi_ptr->rx_channel = MHI_CLIENT_IP_HW_0_IN +
++					(MHI_CLIENT_CHANNEL)((index * 2));
++			pr_err("[MDM-DIAG] HW-CHAN: tx_chan=%d rx_chan=%d\n",
++			       rmnet_mhi_ptr->tx_channel,
++			       rmnet_mhi_ptr->rx_channel);
++		}
+ 		rmnet_mhi_ptr->tx_client_handle = 0;
+ 		rmnet_mhi_ptr->rx_client_handle = 0;
+ 		rmnet_mhi_ptr->mru = MHI_DEFAULT_MRU;
+
+--- a/drivers/pci/host/pci-exynos.c
++++ b/drivers/pci/host/pci-exynos.c
+@@ -73,6 +73,14 @@ static irqreturn_t exynos_pcie_msi_irq_handler(int irq, void *arg);
+ static void exynos_pcie_msi_init(struct pcie_port *pp);
+ #endif
+ 
++/* [MDM-bringup][BISECT-5] 诊断标志：ch0 是否在 probe 阶段跳过了 resumed_phydown()。
++ * 用一个可读的全局标志，避免再出现"补丁到底生效没有"无法验证的情况
++ * （dmesg 环形缓冲太小，开机早期的 dev_info 会被冲掉）。
++ * 读取方式：cat /sys/bus/platform/devices/10ee0000.pcie0/pcie_sysfs */
++static int g_mdm_skip_phydown;
++/* [MDM-bringup][BISECT-6] ch0 是否跳过了 cp2ap_wake 中断注册 */
++static int g_mdm_skip_wakeirq;
++
+ static struct notifier_block argos_l1ss_nb = {
+ 	.notifier_call = sec_argos_l1ss_notifier,
+ };
+@@ -185,8 +193,44 @@ static ssize_t show_pcie(struct device *dev,
+ 		struct device_attribute *attr,
+ 		char *buf)
+ {
+-
+-	return snprintf(buf, PAGE_SIZE, "0: send pme turn off message\n");
++	struct exynos_pcie *exynos_pcie = dev_get_drvdata(dev);
++	struct pcie_port *pp = exynos_pcie ? &exynos_pcie->pp : NULL;
++	int n;
++
++	n = snprintf(buf, PAGE_SIZE,
++			"0: send pme turn off message [BISECT-5 phydown_skipped=%d wakeirq_skipped=%d]\n",
++			g_mdm_skip_phydown, g_mdm_skip_wakeirq);
++
++	/*
++	 * [MDM-bringup][DIAG-MEMWIN] 把 PCIe 内存窗口的解析结果暴露到用户态。
++	 *
++	 * 为什么不用 printk：内核命令行带 loglevel=4，dev_info(KERN_INFO=6) 会被
++	 * 挡掉；而 dmesg 环形缓冲又会被开机后期的大量 XactErr 刷掉，
++	 * 所以"打印"这条路在本机不可靠。sysfs 读接口是确定能拿到的。
++	 *
++	 * 用途：判断端点 BAR0 被分配到 0x0 的原因 ——
++	 *   pp->mem.start == 0  → DTB ranges 解析/类型判定有问题
++	 *   pp->mem.start != 0  → 问题在 pci_assign_unassigned_resources() 的资源树
++	 */
++	if (pp) {
++		n += snprintf(buf + n, PAGE_SIZE - n,
++			"[MEMWIN] mem.start=0x%llx mem.end=0x%llx mem_size=0x%llx mem_bus=0x%llx\n",
++			(unsigned long long)pp->mem.start,
++			(unsigned long long)pp->mem.end,
++			(unsigned long long)pp->config.mem_size,
++			(unsigned long long)pp->config.mem_bus_addr);
++		n += snprintf(buf + n, PAGE_SIZE - n,
++			"[MEMWIN] io.start=0x%llx io_size=0x%llx io_bus=0x%llx\n",
++			(unsigned long long)pp->io.start,
++			(unsigned long long)pp->config.io_size,
++			(unsigned long long)pp->config.io_bus_addr);
++		n += snprintf(buf + n, PAGE_SIZE - n,
++			"[MEMWIN] cfg.start=0x%llx cfg0_size=0x%llx mem_base=0x%llx\n",
++			(unsigned long long)pp->cfg.start,
++			(unsigned long long)pp->config.cfg0_size,
++			(unsigned long long)pp->mem_base);
++	}
++	return n;
+ }
+ 
+ static ssize_t store_pcie(struct device *dev,
+@@ -215,6 +259,72 @@ static ssize_t store_pcie(struct device *dev,
+ 		exynos_pcie_poweron(exynos_pcie->ch_num);
+ 	}
+ #endif
++	/* [MDM-bringup] 用户态触发 ch0 建链的入口。
++	 * 背景：ch0 的链路只能由 exynos_pcie_poweron(0) 建立，而它原本的唯一入口是
++	 * cp2ap_wake 中断 —— 但实测【注册那个中断本身就会打断 MDM9635 PBL 的 HSIC】
++	 * （gpio-26 在这块 CHN 板上是 modem 的握手脚），所以必须先跳过中断注册、
++	 * 等 modem 起来后再用它建链：
++	 *     echo 2 > /sys/bus/platform/devices/10ee0000.pcie0/pcie_sysfs
++	 */
++	else if (enable == 2) {
++		int rc;
++		dev_info(dev, "%s: userspace-triggered exynos_pcie_poweron(ch%d)\n",
++				__func__, exynos_pcie->ch_num);
++		rc = exynos_pcie_poweron(exynos_pcie->ch_num);
++		/*
++		 * [MDM-bringup][FIX-LINKUP] ★★ 必须补发 LINKUP 事件 ★★
++		 *
++		 * MHI 驱动（drivers/mhi/mhi_iface.c）的 probe 只做一件事：
++		 * 注册 exynos_pcie_register_event(LINKDOWN|LINKUP|WAKEUP)。
++		 * **真正的初始化全在 mhi_link_state_cb() 里，由 LINKUP 事件驱动**：
++		 *   LINKUP → mhi_link_state_cb() → mhi_init_pcie_device()
++		 *          → mhi_init_device_ctxt() → mhi_esoc_register()
++		 *          → 状态机 STATE_TRANSITION_RESET → BHI 引导 AMSS
++		 *
++		 * 而 MHI 的 probe 发生在 PCI 枚举【之后】：链路早已建立、LINKUP 早已过去，
++		 * 它注册时什么都不会再收到。
++		 *
++		 * 原厂路径是 handle_wake_func()（cp2ap_wake 中断）：probe_ok==0 时
++		 * 先 exynos_pcie_poweron() 再 notify_callback(LINKUP)（见本文件 464-465 行）。
++		 * 我们这条用户态入口当初只抄了 poweron、漏了 notify，结果就是：
++		 * mhi_probe 打印 "Entering."、BAR 分配完，然后**永远静止**
++		 * —— modem 等不到 MHI 对端，30 秒后自报 ERRFATAL。
++		 *
++		 * 这里补上与原厂完全相同的两步，保持语义一致。
++		 */
++		if (!rc) {
++			/*
++			 * [MDM-bringup][FIX-EARLY-ASSIGN] ★★ 在通知 MHI 之前，先把
++			 * PCI 资源分配跑完 ★★
++			 *
++			 * 实测时序（2026-10-04，k53 的 DIAG 输出）：
++			 *   [188.6939] mhi_probe: DIAG cfg read BAR0=0x00000004   ← config 可读写
++			 *   [188.6940] pci_assign_resource(BAR0) ret=1
++			 *              "BAR 0: can't assign mem (size 0x1000)"     ← 分不到：没有父窗口
++			 *   [188.6947] pcieport 0000:00:00.0: BAR 8: assigned [mem 0x0-0xfffff]
++			 *                                                ↑ 父窗口 180ms 后才建好
++			 *
++			 * 也就是说 dw_pcie_scan() 内部的 pci_assign_unassigned_resources()
++			 * 是在端点驱动 probe【之后】才把桥窗口分配好的，
++			 * 于是 MHI probe 时 pci_resource_start() 只能是 0，
++			 * MHI 初始化必然失败（/dev/mhi* 与 rmnet_mhi0 永不出现）。
++			 *
++			 * 修法：在这里再跑一次。该函数对已分配的资源是幂等的，
++			 * 但因为此时桥窗口已经就绪，未分配的端点 BAR 这次能分到。
++			 */
++			dev_info(dev, "%s: 补跑 pci_assign_unassigned_resources()（确保 BAR 在 MHI probe 前就绪）\n",
++					__func__);
++			pci_assign_unassigned_resources();
++
++			dev_info(dev, "%s: notify MHI EXYNOS_PCIE_EVENT_LINKUP(ch%d)\n",
++					__func__, exynos_pcie->ch_num);
++			exynos_pcie_notify_callback(&exynos_pcie->pp,
++						    EXYNOS_PCIE_EVENT_LINKUP);
++		} else {
++			dev_err(dev, "%s: exynos_pcie_poweron(%d) failed rc=%d\n",
++					__func__, exynos_pcie->ch_num, rc);
++		}
++	}
+ 
+ 	return count;
+ }
+@@ -379,7 +489,13 @@ retry:
+ 				if(mdm_get_fatal_status()) {
+ 					return -EPIPE;
+ 				} else {
+-					panic("PCIE LINK UP FAIL - NEED CP DUMP");
++					/* [MDM-bringup] 原为 panic("PCIE LINK UP FAIL - NEED CP DUMP")。
++					 * modem 未上电时链路必然失败，panic 会让系统完全无法启动；
++					 * 改为优雅失败：系统正常启动，之后由用户态给 modem 上电，
++					 * 再从 userspace 触发 PCIe rescan / 重新 bind 完成枚举。 */
++					dev_err(dev, "%s: MDM PCIe link not up (modem unpowered?) - deferring\n",
++							__func__);
++					return -EPROBE_DEFER;
+ 				}
+ 			}
+ #endif
+@@ -1061,6 +1177,16 @@ static int __init exynos_pcie_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
++	/* [MDM-bringup][BISECT-6] ch0 跳过 cp2ap_wake 中断注册。
++	 * 怀疑点：pcie,cp2ap_wake = <&gpa3 2> = gpio-26，正好夹在
++	 * modem 的 MDM2AP_ERRFATAL(gpa3-0=gpio-24) 与 AP2MDM_ERRFATAL(gpa3-4=gpio-28)
++	 * 之间。devm_request_irq(IRQF_TRIGGER_FALLING) 会把该脚重配成中断输入，
++	 * 若它在这块 CHN 板上其实是 modem 的握手脚，就会打断 PBL 的 HSIC。
++	 * 生效可由 pcie_sysfs 的 wakeirq_skipped=1 验证。 */
++	if (soc_is_exynos7420() && exynos_pcie->ch_num == 0) {
++		g_mdm_skip_wakeirq = 1;
++		goto mdm_skip_wakeirq;
++	}
+ 	if (soc_is_exynos7420() && exynos_pcie->ch_num == 0) {
+ 		/* IRQ request for cp2ap_wake */
+ 		exynos_pcie->cp2ap_wake_gpio = of_get_named_gpio(root_node, "pcie,cp2ap_wake", 0);
+@@ -1096,7 +1222,17 @@ static int __init exynos_pcie_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
+-	exynos_pcie_resumed_phydown(pp);
++	/* [MDM-bringup][BISECT-5] ch0 跳过 resumed_phydown()。
++	 * 理由：用户态加载在开机 ~50s 才做，probe 早已结束 —— 能"隔空"破坏
++	 * modem PBL 的只可能是 probe 留下的【持久硬件状态】：
++	 *   pinctrl  -> 已排除（去掉后配合 probe 跳过就能 12/12）
++	 *   PERST    -> 已排除（改成 high 仍 0/12）
++	 *   phydown  -> 本项：exynos_pcie_clock_enable(1) + writel(1, pmu+PCIE_PHY_CONTROL)
++	 * 生效可由 pcie_sysfs 里的 phydown_skipped=1 验证。 */
++	if (soc_is_exynos7420() && exynos_pcie->ch_num == 0)
++		g_mdm_skip_phydown = 1;
++	else
++		exynos_pcie_resumed_phydown(pp);
+ 
+ 	if (soc_is_exynos7420() && exynos_pcie->ch_num == 1) {
+ 		exynos_pcie->eint_irq = gpio_to_irq(of_get_gpio(root_node, 1));
+@@ -1111,6 +1247,8 @@ static int __init exynos_pcie_probe(struct platform_device *pdev)
+ 		exynos_pcie->pcie_tpoweron_max = 0;
+ 	}
+ 
++mdm_skip_wakeirq:
++
+ 	ret = add_pcie_port(pp, pdev);
+ 	if (ret)
+ 		goto probe_fail;
+
+--- a/drivers/pci/host/pcie-designware.c
++++ b/drivers/pci/host/pcie-designware.c
+@@ -526,6 +526,21 @@ int dw_pcie_host_init(struct pcie_port *pp)
+ 	/* Get the I/O and memory ranges from DT */
+ 	for_each_of_pci_range(&parser, &range) {
+ 		unsigned long restype = range.flags & IORESOURCE_TYPE_BITS;
++		/*
++		 * [MDM-bringup][DIAG-MEMWIN] 诊断 pcie0 端点 BAR 被分配到地址 0。
++		 * 现象：mhi_probe 后 BAR0 = 0x0，pci_request_region 报
++		 *   "mhi 0000:01:00.0: BAR 0: can't reserve [mem 0x00000000-0x00000fff 64bit]"
++		 * 导致 MHI 初始化失败、/dev/mhi* 与 rmnet_mhi0 永不出现。
++		 * 把每个 ranges 项的解析结果打出来，用于区分
++		 * "ranges 解析错" 还是 "资源树建立错"。
++		 */
++		dev_info(pp->dev,
++			"[DIAG-MEMWIN] range flags=0x%x pci=0x%llx cpu=0x%llx size=0x%llx restype=0x%lx\n",
++			range.flags,
++			(unsigned long long)range.pci_addr,
++			(unsigned long long)range.cpu_addr,
++			(unsigned long long)range.size,
++			restype);
+ 		if (restype == IORESOURCE_IO) {
+ 			of_pci_range_to_resource(&range, np, &pp->io);
+ 			pp->io.name = "I/O";
+@@ -561,6 +576,28 @@ int dw_pcie_host_init(struct pcie_port *pp)
+ 		}
+ 	}
+ 
++	/*
++	 * [MDM-bringup][DIAG-MEMWIN] 解析结果汇总。
++	 * 期望：mem.start 应当是 DTB ranges 里那个非预取内存窗口的 CPU 地址
++	 *       （本板应为 0x18011000 量级），mem_size ≈ 0x3feefff。
++	 * 若 mem.start == 0 → ranges 解析/类型判定有问题；
++	 * 若非 0 但端点 BAR 仍为 0 → 问题在 pci_assign_unassigned_resources()
++	 *       的资源树（父窗口没挂上去）。
++	 */
++	dev_info(pp->dev,
++		"[DIAG-MEMWIN] parsed: mem.start=0x%llx mem.end=0x%llx mem_size=0x%llx mem_bus_addr=0x%llx\n",
++		(unsigned long long)pp->mem.start,
++		(unsigned long long)pp->mem.end,
++		(unsigned long long)pp->config.mem_size,
++		(unsigned long long)pp->config.mem_bus_addr);
++	dev_info(pp->dev,
++		"[DIAG-MEMWIN] parsed: io.start=0x%llx io_size=0x%llx io_bus_addr=0x%llx cfg.start=0x%llx cfg_size=0x%llx\n",
++		(unsigned long long)pp->io.start,
++		(unsigned long long)pp->config.io_size,
++		(unsigned long long)pp->config.io_bus_addr,
++		(unsigned long long)pp->cfg.start,
++		(unsigned long long)pp->config.cfg0_size);
++
+ 	pp->cfg0_base = pp->cfg.start;
+ 	pp->cfg1_base = pp->cfg.start + pp->config.cfg0_size;
+ 	pp->io_base = pp->io.start;
+
+--- a/drivers/usb/host/ehci-hub.c
++++ b/drivers/usb/host/ehci-hub.c
+@@ -393,7 +393,7 @@ static int ehci_bus_resume (struct usb_hcd *hcd)
+ #ifdef CONFIG_MDM_HSIC_PM
+ 	ehci_writel(ehci, ehci->command | CMD_LRESET, &ehci->regs->command);
+ 
+-	retval = handshake(ehci, &ehci->regs->command,
++	retval = ehci_handshake(ehci, &ehci->regs->command,
+ 		   CMD_LRESET, 0, 100000 /* 100msec */);
+ 	ehci_dbg(ehci, "LRESET %d\n", retval);
+ #endif
+
+--- a/drivers/usb/misc/ks_bridge.c
++++ b/drivers/usb/misc/ks_bridge.c
+@@ -77,7 +77,12 @@ struct ks_bridge {
+ 	char			*name;
+ 	spinlock_t		lock;
+ 	struct workqueue_struct	*wq;
+-	struct work_struct	to_mdm_work;
++	struct delayed_work	to_mdm_work;
++	unsigned char		*tx_acc;
++	int			tx_acc_len;
++	int			tx_acc_sz;
++	int			req_len;
++	int			req_left;
+ 	struct work_struct	start_rx_work;
+ 	struct list_head	to_mdm_list;
+ 	struct list_head	to_ks_list;
+@@ -290,10 +295,50 @@ static void ksb_tx_cb(struct urb *urb)
+ 	wake_up(&ksb->pending_urb_wait);
+ }
+ 
++/* [MDM-bringup] 把聚合缓冲里的字节打包进 to_mdm_list（不持锁分配，锁内校验） */
++#define KSB_AGG_MAX   16384
++static void ksb_agg_flush_all(struct ks_bridge *ksb)
++{
++	unsigned long flags;
++	struct data_pkt *pkt;
++	int n;
++	unsigned int want;
++
++	spin_lock_irqsave(&ksb->lock, flags);
++	n = ksb->tx_acc_len;
++	spin_unlock_irqrestore(&ksb->lock, flags);
++	if (n <= 0 || n > ksb->tx_acc_sz)
++		return;
++
++	pkt = ksb_alloc_data_pkt(n, GFP_KERNEL, ksb);
++	if (IS_ERR(pkt))
++		return;
++
++	spin_lock_irqsave(&ksb->lock, flags);
++	if (ksb->tx_acc_len != n) {           /* 期间被改过 → 放弃本次，避免越界/错位 */
++		spin_unlock_irqrestore(&ksb->lock, flags);
++		ksb_free_data_pkt(pkt);
++		return;
++	}
++	want = (unsigned int)n;
++	memcpy(pkt->buf, ksb->tx_acc, want);
++	pkt->len = want;
++	ksb->tx_acc_len = 0;
++	ksb->req_left -= (int)want;           /* ★ 递减；减到 0 表示该请求发完 */
++	if (ksb->req_left < 0)
++		ksb->req_left = 0;
++	if (ksb->req_left == 0)
++		ksb->req_len = 0;
++	list_add_tail(&pkt->list, &ksb->to_mdm_list);
++	spin_unlock_irqrestore(&ksb->lock, flags);
++}
++
+ static void ksb_tomdm_work(struct work_struct *w)
+ {
+-	struct ks_bridge *ksb = container_of(w, struct ks_bridge, to_mdm_work);
++	struct ks_bridge *ksb = container_of(to_delayed_work(w), struct ks_bridge, to_mdm_work);
+ 	struct data_pkt	*pkt;
++	ksb_agg_flush_all(ksb);               /* 先把聚合缓冲的残余打成包 */
++	if (ksb->tx_acc_len > 0) return;      /* 极小概率的竞争：下次再来 */
+ 	unsigned long flags;
+ 	struct urb *urb;
+ 	int ret;
+@@ -382,11 +427,70 @@ static ssize_t ksb_fs_write(struct file *fp, const char __user *buf,
+ 		return ret;
+ 	}
+ 
++	/* [MDM-bringup] 诊断：打印 ks 实际写入的字节（纯打印，不改逻辑） */
++	{
++		static int n_small = 0, n_big = 0;
++		if (count <= 64) {
++			if (n_small < 40) {
++				print_hex_dump(KERN_INFO, "KSB-WC: ", DUMP_PREFIX_OFFSET, 16, 1,
++					       pkt->buf, count, false);
++				n_small++;
++			}
++		} else if (n_big < 2) {
++			print_hex_dump(KERN_INFO, "KSB-WD: ", DUMP_PREFIX_OFFSET, 16, 1,
++				       pkt->buf, count > 96 ? 96 : count, false);
++			n_big++;
++		}
++	}
++
++	/* [MDM-bringup v2] ks 的写入粒度是 4 字节（控制包与数据都一样）。
++	 * 三条件任一满足即冲刷：1) 成帧 2) 达阈值 3) 2ms 超时（由 delayed work 触发）。 */
++	if (count <= 8) {
++		unsigned int need; int full; int overflow;
++		spin_lock_irqsave(&ksb->lock, flags);
++		overflow = (ksb->tx_acc_len + (int)count > ksb->tx_acc_sz);
++		if (!overflow) {
++			memcpy(ksb->tx_acc + ksb->tx_acc_len, pkt->buf, count);
++			ksb->tx_acc_len += (int)count;
++		}
++		need = 8;
++		if (!overflow && ksb->tx_acc_len >= 8) {
++			unsigned int l = (unsigned int)ksb->tx_acc[4] | ((unsigned int)ksb->tx_acc[5] << 8) |
++					 ((unsigned int)ksb->tx_acc[6] << 16) | ((unsigned int)ksb->tx_acc[7] << 24);
++			if (l >= 8 && l <= 64)
++				need = l;                     /* 控制包：精确按头长度成帧 */
++			else if (ksb->req_left > 0) {
++				/* ★ 数据：按 modem 请求的剩余量分块（一次最多缓冲大小） */
++				need = (ksb->req_left > ksb->tx_acc_sz) ?
++					(unsigned int)ksb->tx_acc_sz : (unsigned int)ksb->req_left;
++			}
++			else
++				need = KSB_AGG_MAX;           /* 兜底阈值 */
++		}
++		full = (!overflow && ksb->tx_acc_len >= (int)need);
++		spin_unlock_irqrestore(&ksb->lock, flags);
++		ksb_free_data_pkt(pkt);
++		if (overflow) {
++			ksb_agg_flush_all(ksb);           /* 缓冲满：先冲掉，本次写入丢失风险最低 */
++			return count;
++		}
++		if (full) {
++			queue_work(ksb->wq, &ksb->to_mdm_work.work);
++		} else if (need == KSB_AGG_MAX || (ksb->req_left <= 0)) {
++			/* 控制包成帧未凑齐 / 兜底阈值：用 2ms 超时冲刷 */
++			schedule_delayed_work(&ksb->to_mdm_work, msecs_to_jiffies(2));
++		} else {
++			/* ★ 数据路径（等 modem 请求的整块）：**不设超时**，攒满即发，
++			 *   避免超时把 4096 的请求切成 3772 这种尺寸 ✗ */
++		}
++		return count;
++	}
++
+ 	spin_lock_irqsave(&ksb->lock, flags);
+ 	list_add_tail(&pkt->list, &ksb->to_mdm_list);
+ 	spin_unlock_irqrestore(&ksb->lock, flags);
+ 
+-	queue_work(ksb->wq, &ksb->to_mdm_work);
++	queue_work(ksb->wq, &ksb->to_mdm_work.work);
+ 
+ 	return count;
+ }
+@@ -597,6 +701,20 @@ static void ksb_rx_cb(struct urb *urb)
+ 	}
+ 
+ add_to_list:
++	/* [MDM-bringup] 记录 modem 的 READ_DATA 请求长度：TX 聚合据此按"请求边界"分块 */
++	if (urb->actual_length >= 20) {
++		unsigned char *b = (unsigned char *)pkt->buf;
++		unsigned int c = (unsigned int)b[0] | ((unsigned int)b[1] << 8) |
++				 ((unsigned int)b[2] << 16) | ((unsigned int)b[3] << 24);
++		if (c == 3) {                     /* SAHARA_READ_DATA */
++			unsigned int l = (unsigned int)b[16] | ((unsigned int)b[17] << 8) |
++					 ((unsigned int)b[18] << 16) | ((unsigned int)b[19] << 24);
++			if (l > 0 && l <= 16U * 1024U * 1024U && ksb->tx_acc_len == 0) {
++				ksb->req_len = (int)l;
++				ksb->req_left = (int)l;      /* ★ 剩余待发字节（可大于缓冲） */
++			}
++		}
++	}
+ 	spin_lock(&ksb->lock);
+ 	pkt->len = urb->actual_length;
+ 	list_add_tail(&pkt->list, &ksb->to_ks_list);
+@@ -699,6 +817,11 @@ ksb_usb_probe(struct usb_interface *ifc, const struct usb_device_id *id)
+ 	udev = interface_to_usbdev(ifc);
+ 	fbdev = mdev = (struct ksb_dev_info *)id->driver_info;
+ 
++	/* [MDM-DIAG] 看见任何 modem USB 设备被枚举并进入本驱动 */
++	pr_err("[MDM-DIAG] ksb_usb_probe ENTER vid=%04x pid=%04x ifc=%u name=%s\n",
++		udev->descriptor.idVendor, udev->descriptor.idProduct,
++		ifc_num, mdev ? mdev->name : "(null)");
++
+ 	bus_id = str_to_busid(udev->bus->bus_name);
+ 	if (bus_id == BUS_UNDEF) {
+ 		dev_err(&udev->dev, "unknown usb bus %s, probe failed\n",
+@@ -920,7 +1043,7 @@ static void ksb_usb_disconnect(struct usb_interface *ifc)
+ 
+ 	clear_bit(USB_DEV_CONNECTED, &ksb->flags);
+ 	wake_up(&ksb->ks_wait_q);
+-	cancel_work_sync(&ksb->to_mdm_work);
++	cancel_delayed_work_sync(&ksb->to_mdm_work);
+ 	cancel_work_sync(&ksb->start_rx_work);
+ 
+ 	device_destroy(ksb->class, ksb->cdev_start_no);
+@@ -1044,7 +1167,13 @@ static int __init ksb_init(void)
+ 			goto dev_free;
+ 		}
+ 
+-		INIT_WORK(&ksb->to_mdm_work, ksb_tomdm_work);
++		INIT_DELAYED_WORK(&ksb->to_mdm_work, ksb_tomdm_work);
++		/* [MDM-bringup] 聚合缓冲：数据流要攒到 ~16KB 再发（ks 每次只写 4 字节） */
++		ksb->tx_acc_sz = 65536;
++		ksb->tx_acc = kzalloc(ksb->tx_acc_sz, GFP_KERNEL);
++		ksb->tx_acc_len = 0;
++		if (!ksb->tx_acc)
++			pr_err("%s: tx_acc alloc failed (aggregation disabled)\n", ksb->id_info.name);
+ 		INIT_WORK(&ksb->start_rx_work, ksb_start_rx_work);
+ 		init_usb_anchor(&ksb->submitted);

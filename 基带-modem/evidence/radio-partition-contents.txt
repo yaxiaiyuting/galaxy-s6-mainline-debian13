@@ -1,0 +1,44 @@
+=== RADIO 分区内容（2026-12-08 实测，只读挂载 vfat）===
+
+分区: /dev/disk/by-partlabel/RADIO  =  /dev/sda11
+大小: 155,648 扇区 = 76 MB
+文件系统: FAT16 (引导扇区 eb 3c 90 "MSDOS5.0")
+已用: 67 MB / 86 MB (78%)
+
+/mnt/radio/image/ 下的文件（按大小排序）：
+  56,079,232  qdsp6sw.mbn     主固件 / AMSS (Qualcomm DSP6 软件)
+   5,147,988  dsp2.mbn        第二个 DSP 镜像
+   3,359,376  apps.mbn        modem 的"应用核"固件
+   2,097,192  acdb.mbn        音频校准数据库
+   2,097,152  mdm_acdb.img    音频校准（镜像形式）
+     371,792  mba.mbn         Modem Boot Authenticator（PBL 之后第二阶段）
+     336,248  tz.mbn          TrustZone 固件
+     182,584  sbl1.mbn        Secondary Boot Loader 1
+     158,284  rpm.mbn         Resource Power Manager
+      20,564  sdi.mbn
+         512  efs1.bin        EFS 模板
+         512  efs2.bin
+         512  efs3.bin
+
+=== 推断的 flashless boot 顺序（对应 vendor 注释"逐个镜像会话"）===
+  PBL（modem 内部 ROM，不可见）
+   → sbl1.mbn        第一个由主机灌入的镜像
+   → mba.mbn         认证 + 引导 AMSS
+   → qdsp6sw.mbn     56 MB 主固件（最耗时的一块）
+   → apps.mbn        modem 应用核
+   → tz.mbn / rpm.mbn / dsp2.mbn / acdb.mbn / sdi.mbn
+   → EFS（efs1/2/3 初始化）
+   → modem 自身启动完成，发 hello packet
+
+=== 其他 modem 相关分区 ===
+  EFS          40,960 扇区 (20 MB)   前 512 字节全 0（可能是裸 EFS 或加密）
+  m9kefs1       8,192 扇区 (4 MB)    有结构化头部 10 00 00 00 03 00 00 00 ...
+  m9kefs2       8,192 扇区 (4 MB)
+  m9kefs3       8,192 扇区 (4 MB)
+  PARAM        16,384 扇区 (8 MB)
+  PERSISTENT    1,536 扇区 (0 MB)    前 512 字节全 0
+  SBFS         30,720 扇区 (15 MB)   未知用途（可能是 secure boot fs）
+
+=== 注意 ===
+- 本次挂载是 **只读**（-o ro），未修改任何内容
+- RADIO 分区在正常使用中由 modem 固件加载流程读取，不要写入
