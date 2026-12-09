@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""CLI control wrapper for g9209-volte.py (/run/g9209-volte.sock)."""
+import json, socket, sys
+
+SOCK = "/run/g9209-volte.sock"
+
+def rpc(payload):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(15.0)
+    s.connect(SOCK)
+    s.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+    buf = b""
+    while not buf.endswith(b"\n"):
+        ch = s.recv(4096)
+        if not ch:
+            break
+        buf += ch
+    s.close()
+    return json.loads(buf.decode("utf-8"))
+
+def usage():
+    print(
+        "Usage: g9209-volte-ctl <command> [args]\n"
+        "  status                      Show VoLTE registration, IPs & call status\n"
+        "  call <number>               Start outgoing VoLTE HD voice call\n"
+        "  answer                      Answer ringing incoming VoLTE call\n"
+        "  hangup                      End active/dialing call\n"
+        "  reject                      Reject ringing incoming call (486 Busy)\n"
+        "  dtmf <0-9|*|#>              Send DTMF tone during active call\n"
+        "  audio speaker|earpiece|headphones  Switch call audio output\n"
+        "  sms <number> <text...>      Send SMS over IMS (ASCII or Chinese)\n"
+        "  inbox [N]                   Show latest N sent/received SMS messages\n"
+        "  reregister                  Force IMS re-registration"
+    )
+    sys.exit(1)
+
+if len(sys.argv) < 2:
+    usage()
+
+cmd = sys.argv[1]
+if cmd == "status":
+    res = rpc({"cmd": "status"})
+elif cmd == "call" and len(sys.argv) >= 3:
+    res = rpc({"cmd": "call", "number": sys.argv[2]})
+elif cmd in ("answer", "hangup", "reject", "reregister"):
+    res = rpc({"cmd": cmd})
+elif cmd == "dtmf" and len(sys.argv) >= 3:
+    res = rpc({"cmd": "dtmf", "digit": sys.argv[2]})
+elif cmd == "audio" and len(sys.argv) >= 3:
+    res = rpc({"cmd": "audio", "mode": sys.argv[2]})
+elif cmd == "sms" and len(sys.argv) >= 4:
+    res = rpc({"cmd": "sms", "to": sys.argv[2], "text": " ".join(sys.argv[3:])})
+elif cmd == "inbox":
+    limit = int(sys.argv[2]) if len(sys.argv) >= 3 else 20
+    res = rpc({"cmd": "inbox", "limit": limit})
+    if res.get("ok"):
+        for m in res["messages"]:
+            arrow = "->" if m["dir"] == "out" else "<-"
+            print(f"[{m['ts']}] {arrow} {m['peer']}: {m['text']}")
+        sys.exit(0)
+else:
+    usage()
+
+print(json.dumps(res, ensure_ascii=False, indent=2))
+sys.exit(0 if res.get("ok") else 1)

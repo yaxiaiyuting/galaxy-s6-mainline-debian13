@@ -35,3 +35,26 @@ artifacts/**/Image*
 !src/linux-7.4-rc5-migration/
 src/linux-7.4-rc5-migration/*
 !src/linux-7.4-rc5-migration/audit/
+
+# ── 基带逆向工作区：大体积采集数据（共约 2.3 GB，本地保留，不进仓库）──
+# fw/ 67MB(RADIO固件) / fw-dl 1.6GB / analysis-* 519MB(含IMEI/NV) / probe-logs
+基带-modem/fw/
+基带-modem/fw-dl/
+基带-modem/analysis-*/
+基带-modem/probe-logs/
+
+# 别的机型（G9200）原厂固件 overlay：不属本项目，体积大且有版权风险
+基带-modem/overlay-g9200-*/
+
+# 分区/固件备份（可能含 EFS/NV/IMEI）
+backups/
+
+# tools/ 下的 ELF 编译产物（源码为同名 .c，用 aarch64-linux-gnu-gcc 重建）
+tools/g9209-sahara
+tools/g9209-sahara.probe
+tools/g9209-hsic-companion
+tools/hsic-diag
+tools/hsic-diag-probe
+tools/__pycache__/
+__pycache__/
+*.pyc
