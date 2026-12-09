@@ -329,22 +329,40 @@ class MM1Bridge:
         if self.loop and self.loop.is_running():
             self.loop.quit()
 
+    def _switch_pw_voice_profile(self, speaker_on):
+        """Switch PipeWire zeroflte card between Voice Call (Mic, Speaker) and Voice Call (Earpiece, Mic)."""
+        try:
+            env = {**__import__("os").environ, "XDG_RUNTIME_DIR": "/run/user/0"}
+            raw = subprocess.check_output(["pw-dump"], env=env, text=True, timeout=3)
+            import json as _json
+            for obj in _json.loads(raw):
+                props = obj.get("info", {}).get("props", {})
+                if props.get("alsa.card_name") != "zeroflte":
+                    continue
+                card_id = obj["id"]
+                target_sub = "Speaker" if speaker_on else "Earpiece"
+                for p in obj.get("info", {}).get("params", {}).get("EnumProfile", []):
+                    pname = p.get("name", "")
+                    if "Voice Call" in pname and target_sub in pname:
+                        subprocess.run(["wpctl", "set-profile", str(card_id), str(p["index"])], env=env, check=False)
+                        LOG.info("CallAudio -> PipeWire card %d profile %d (%s)", card_id, p["index"], pname)
+                        return
+        except Exception as e:
+            LOG.warning("CallAudio PipeWire profile switch failed: %s", e)
+
     def _subscribe_callaudio(self):
         try:
-            sbus = Gio.bus_get_for_address_sync(
-                "unix:path=/run/user/0/bus",
-                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-                None, None,
-            )
+            sbus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            self._ca_mode = 0
             def _on_ca_prop(conn, sender, path, iface, sig, params):
                 if_name, changed, _ = params.unpack()
-                if if_name == "org.mobian_project.CallAudio" and "SpeakerState" in changed:
-                    dev = "Speaker" if changed["SpeakerState"] else "Earpiece"
-                    LOG.info("CallAudio SpeakerState=%s -> switching UCM to %s", changed["SpeakerState"], dev)
-                    subprocess.Popen(
-                        f"alsaucm -c zeroflte set _verb HiFi set _enadev {dev} set _enadev Mic",
-                        shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    )
+                if if_name != "org.mobian_project.CallAudio":
+                    return
+                if "AudioMode" in changed:
+                    self._ca_mode = int(changed["AudioMode"])
+                if "SpeakerState" in changed and self._ca_mode == 1:
+                    sp_on = bool(changed["SpeakerState"])
+                    threading.Thread(target=self._switch_pw_voice_profile, args=(sp_on,), daemon=True).start()
             sbus.signal_subscribe(
                 "org.mobian_project.CallAudio",
                 "org.freedesktop.DBus.Properties",
@@ -355,9 +373,9 @@ class MM1Bridge:
                 _on_ca_prop,
             )
             self._sbus = sbus
-            LOG.info("Subscribed to CallAudio SpeakerState on session bus")
+            LOG.info("Subscribed to CallAudio SpeakerState -> PipeWire Voice Call profile switcher")
         except Exception as e:
-            LOG.debug("CallAudio subscription skipped: %s", e)
+            LOG.warning("CallAudio subscription failed: %s", e)
 
     def _run_loop(self):
         self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)

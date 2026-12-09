@@ -425,14 +425,114 @@ def esp_unwrap(pkt, ik16, alg="hmac-sha-1-96"):
     return None
 
 # =============================================================================
-# 4. GStreamer Bidirectional RTP <-> PipeWire Voice Bridge (AMR-WB / AMR-NB)
+# 4. GStreamer Bidirectional RTP <-> PipeWire Voice Bridge (AMR-WB / AMR / G.711)
+#    Includes bit-exact RFC 4867 Bandwidth-Efficient (oa=0) <-> Octet-Aligned (oa=1)
 # =============================================================================
+
+AMR_WB_BITS = {0: 132, 1: 177, 2: 253, 3: 285, 4: 317, 5: 365, 6: 397, 7: 461, 8: 477, 9: 40, 14: 0, 15: 0}
+AMR_NB_BITS = {0: 95, 1: 103, 2: 118, 3: 134, 4: 148, 5: 159, 6: 204, 7: 244, 8: 39, 15: 0}
+
+def _rtp_hdr_len(pkt):
+    if len(pkt) < 12:
+        return None
+    off = 12 + 4 * (pkt[0] & 0x0F)
+    if pkt[0] & 0x10:
+        if len(pkt) < off + 4:
+            return None
+        off += 4 + 4 * ((pkt[off + 2] << 8) | pkt[off + 3])
+    return off if off <= len(pkt) else None
+
+def amr_rtp_oa_to_be(pkt, is_wb):
+    """Convert RFC 4867 Octet-Aligned (oa=1) AMR/AMR-WB RTP packet -> Bandwidth-Efficient (oa=0)."""
+    off = _rtp_hdr_len(pkt)
+    if off is None or off + 2 > len(pkt):
+        return pkt
+    pay = pkt[off:]
+    btab = AMR_WB_BITS if is_wb else AMR_NB_BITS
+    cmr = (pay[0] >> 4) & 0x0F
+    tocs = []
+    pos = 1
+    while pos < len(pay):
+        b = pay[pos]; pos += 1
+        f = (b >> 7) & 1
+        ft = (b >> 3) & 0x0F
+        q = (b >> 2) & 1
+        tocs.append((f, ft, q))
+        if f == 0:
+            break
+    acc = cmr
+    nbits = 4
+    for f, ft, q in tocs:
+        acc = (acc << 6) | (f << 5) | (ft << 1) | q
+        nbits += 6
+    for _, ft, _ in tocs:
+        k = btab.get(ft, 0)
+        if k == 0:
+            continue
+        nbytes = (k + 7) // 8
+        if pos + nbytes > len(pay):
+            return pkt
+        chunk = int.from_bytes(pay[pos : pos + nbytes], "big") >> (nbytes * 8 - k)
+        pos += nbytes
+        acc = (acc << k) | chunk
+        nbits += k
+    pad = (8 - (nbits % 8)) % 8
+    acc <<= pad
+    return pkt[:off] + acc.to_bytes((nbits + pad) // 8, "big")
+
+def amr_rtp_be_to_oa(pkt, is_wb):
+    """Convert RFC 4867 Bandwidth-Efficient (oa=0) AMR/AMR-WB RTP packet -> Octet-Aligned (oa=1)."""
+    off = _rtp_hdr_len(pkt)
+    if off is None or off + 2 > len(pkt):
+        return pkt
+    pay = pkt[off:]
+    btab = AMR_WB_BITS if is_wb else AMR_NB_BITS
+    total_bits = len(pay) * 8
+    val = int.from_bytes(pay, "big")
+    bitpos = 0
+    def take(n):
+        nonlocal bitpos
+        if bitpos + n > total_bits:
+            return None
+        shift = total_bits - bitpos - n
+        bitpos += n
+        return (val >> shift) & ((1 << n) - 1)
+    cmr = take(4)
+    if cmr is None:
+        return pkt
+    tocs = []
+    while True:
+        hdr6 = take(6)
+        if hdr6 is None:
+            return pkt
+        f = (hdr6 >> 5) & 1
+        ft = (hdr6 >> 1) & 0x0F
+        q = hdr6 & 1
+        tocs.append((f, ft, q))
+        if f == 0:
+            break
+    out = bytearray([cmr << 4])
+    for f, ft, q in tocs:
+        out.append((f << 7) | (ft << 3) | (q << 2))
+    for _, ft, _ in tocs:
+        k = btab.get(ft, 0)
+        if k == 0:
+            continue
+        bits = take(k)
+        if bits is None:
+            return pkt
+        nbytes = (k + 7) // 8
+        out.extend((bits << (nbytes * 8 - k)).to_bytes(nbytes, "big"))
+    return pkt[:off] + bytes(out)
 
 class GstVoiceBridge:
     def __init__(self):
         self.rx_pipe = None
         self.tx_pipe = None
         self.gsock = None
+        self.relay_stop = None
+        self.relay_thread = None
+        self.relay_socks = []
         self.lock = threading.Lock()
         self.active_info = None
 
@@ -440,43 +540,77 @@ class GstVoiceBridge:
         with self.lock:
             self._stop_locked()
             os.environ["XDG_RUNTIME_DIR"] = "/run/user/0"
-            is_wb = codec.upper() == "AMR-WB"
-            rate = 16000 if is_wb else 8000
-            enc_name = "AMR-WB" if is_wb else "AMR"
-            dec_elem = "amrwbdec" if is_wb else "amrnbdec"
-            enc_elem = "voamrwbenc" if is_wb else "amrnbenc"
-            oa = "1" if octet_align else "0"
+            cname = codec.upper()
+            is_wb = cname == "AMR-WB"
+            is_amr = cname in ("AMR-WB", "AMR")
+            need_be_relay = is_amr and (octet_align == 0)
 
-            # Create ONE shared IPv6 UDP Gio.Socket for symmetric RTP (same local port TX & RX)
-            gsock = Gio.Socket.new(Gio.SocketFamily.IPV6, Gio.SocketType.DATAGRAM, Gio.SocketProtocol.UDP)
-            inet_addr = Gio.InetAddress.new_from_string(local_ip6)
-            gsock.bind(Gio.InetSocketAddress.new(inet_addr, local_port), True)
-            self.gsock = gsock
+            if cname == "PCMA":
+                rate = 8000
+                rx_caps = f"application/x-rtp,media=(string)audio,clock-rate=(int)8000,encoding-name=(string)PCMA,payload=(int){pt}"
+                rx_chain = "rtppcmadepay ! alawdec"
+                tx_chain = f"alawenc ! rtppcmapay pt={pt}"
+            elif cname == "PCMU":
+                rate = 8000
+                rx_caps = f"application/x-rtp,media=(string)audio,clock-rate=(int)8000,encoding-name=(string)PCMU,payload=(int){pt}"
+                rx_chain = "rtppcmudepay ! mulawdec"
+                tx_chain = f"mulawenc ! rtppcmupay pt={pt}"
+            else:
+                rate = 16000 if is_wb else 8000
+                dec_elem = "amrwbdec" if is_wb else "amrnbdec"
+                enc_elem = "voamrwbenc" if is_wb else "amrnbenc"
+                enc_props = "band-mode=8" if is_wb else "band-mode=7"
+                # GStreamer rtpamrdepay/rtpamrpay always speak octet-align=(string)1;
+                # if carrier negotiated oa=0, our RFC 4867 relay translates transparently!
+                rx_caps = (
+                    f"application/x-rtp,media=(string)audio,clock-rate=(int){rate},"
+                    f"encoding-name=(string){cname},payload=(int){pt},octet-align=(string)1"
+                )
+                rx_chain = f"rtpamrdepay ! {dec_elem}"
+                tx_chain = f"{enc_elem} {enc_props} ! rtpamrpay pt={pt}"
 
-            # Downlink: RTP IPv6 -> JitterBuffer -> AMR depay/dec -> PipeWire Speaker/Earpiece
-            rx_caps = (
-                f"application/x-rtp,media=(string)audio,clock-rate=(int){rate},"
-                f"encoding-name=(string){enc_name},payload=(int){pt},octet-align=(string){oa}"
-            )
+            if need_be_relay:
+                # Localhost IPv6 relay: net_sock(local_ip6:local_port, oa=0) <-> gst_sock(::1:port+4, oa=1)
+                relay_port = local_port + 2
+                gst_port = local_port + 4
+                net_sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                net_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                net_sock.bind((local_ip6, local_port))
+                net_sock.setblocking(False)
+                rel_sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                rel_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                rel_sock.bind(("::1", relay_port))
+                rel_sock.setblocking(False)
+                self.relay_socks = [net_sock, rel_sock]
+                self.relay_stop = threading.Event()
+
+                gsock = Gio.Socket.new(Gio.SocketFamily.IPV6, Gio.SocketType.DATAGRAM, Gio.SocketProtocol.UDP)
+                gsock.bind(Gio.InetSocketAddress.new(Gio.InetAddress.new_from_string("::1"), gst_port), True)
+                self.gsock = gsock
+                gst_dst_host, gst_dst_port = "::1", relay_port
+            else:
+                gsock = Gio.Socket.new(Gio.SocketFamily.IPV6, Gio.SocketType.DATAGRAM, Gio.SocketProtocol.UDP)
+                gsock.bind(Gio.InetSocketAddress.new(Gio.InetAddress.new_from_string(local_ip6), local_port), True)
+                self.gsock = gsock
+                gst_dst_host, gst_dst_port = remote_ip6, remote_port
+
             rx_desc = (
                 f'udpsrc name=rtprx close-socket=false caps="{rx_caps}" '
                 f"! rtpjitterbuffer latency=60 drop-on-latency=true "
-                f"! rtpamrdepay ! {dec_elem} ! audioconvert ! audioresample "
+                f"! {rx_chain} ! audioconvert ! audioresample "
                 f"! pipewiresink sync=false"
             )
-
-            # Uplink: PipeWire DMIC Main Mic -> AMR enc/pay -> RTP IPv6
-            enc_props = "band-mode=8" if is_wb else "band-mode=7"
             tx_desc = (
                 f"pulsesrc ! audioconvert ! audioresample "
                 f"! audio/x-raw,rate={rate},channels=1,format=S16LE "
-                f"! {enc_elem} {enc_props} ! rtpamrpay pt={pt} "
-                f'! udpsink name=rtptx close-socket=false host="{remote_ip6}" port={remote_port} '
+                f"! {tx_chain} "
+                f'! udpsink name=rtptx close-socket=false host="{gst_dst_host}" port={gst_dst_port} '
                 f"sync=false async=false"
             )
 
-            LOG.info("Starting GStreamer VoLTE audio (%s PT=%d oa=%s) [%s]:%d <-> [%s]:%d",
-                     enc_name, pt, oa, local_ip6, local_port, remote_ip6, remote_port)
+            LOG.info("Starting GStreamer VoLTE audio (%s PT=%d oa=%d%s) [%s]:%d <-> [%s]:%d",
+                     cname, pt, octet_align, " via RFC4867-relay" if need_be_relay else "",
+                     local_ip6, local_port, remote_ip6, remote_port)
             try:
                 self.rx_pipe = Gst.parse_launch(rx_desc)
                 self.tx_pipe = Gst.parse_launch(tx_desc)
@@ -499,11 +633,39 @@ class GstVoiceBridge:
                     return Gst.PadProbeReturn.OK
                 rtprx.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, _on_rx)
                 rtptx.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, _on_tx)
+
+                if need_be_relay:
+                    stop_ev = self.relay_stop
+                    def _relay_loop():
+                        while not stop_ev.is_set():
+                            try:
+                                rdy, _, _ = select.select([net_sock, rel_sock], [], [], 0.2)
+                            except Exception:
+                                break
+                            if net_sock in rdy:
+                                try:
+                                    pkt, _ = net_sock.recvfrom(2048)
+                                    if len(pkt) >= 12 and (pkt[1] & 0x7F) == pt:
+                                        pkt = amr_rtp_be_to_oa(pkt, is_wb)
+                                    rel_sock.sendto(pkt, ("::1", gst_port))
+                                except Exception:
+                                    pass
+                            if rel_sock in rdy:
+                                try:
+                                    pkt, _ = rel_sock.recvfrom(2048)
+                                    if len(pkt) >= 12 and (pkt[1] & 0x7F) == pt:
+                                        pkt = amr_rtp_oa_to_be(pkt, is_wb)
+                                    net_sock.sendto(pkt, (remote_ip6, remote_port))
+                                except Exception:
+                                    pass
+                    self.relay_thread = threading.Thread(target=_relay_loop, daemon=True)
+                    self.relay_thread.start()
+
                 r1 = self.rx_pipe.set_state(Gst.State.PLAYING)
                 r2 = self.tx_pipe.set_state(Gst.State.PLAYING)
                 LOG.info("GStreamer pipelines state change: rx=%s tx=%s", r1.value_nick, r2.value_nick)
                 self.active_info = {
-                    "codec": enc_name, "pt": pt, "rate": rate,
+                    "codec": cname, "pt": pt, "oa": octet_align, "rate": rate,
                     "local": f"[{local_ip6}]:{local_port}",
                     "remote": f"[{remote_ip6}]:{remote_port}",
                     "stats": stats,
@@ -534,6 +696,18 @@ class GstVoiceBridge:
         self._drain_bus()
         if self.active_info and "stats" in self.active_info:
             LOG.info("GStreamer VoLTE RTP summary: %s", self.active_info["stats"])
+        if self.relay_stop:
+            self.relay_stop.set()
+        if self.relay_thread and self.relay_thread.is_alive():
+            self.relay_thread.join(timeout=0.6)
+        for s in self.relay_socks:
+            try:
+                s.close()
+            except Exception:
+                pass
+        self.relay_socks = []
+        self.relay_stop = None
+        self.relay_thread = None
         for p in (self.tx_pipe, self.rx_pipe):
             if p:
                 try:
@@ -581,25 +755,55 @@ def split_route_list(rr_lines):
 
 def parse_remote_sdp(msg):
     """Extract (remote_ip6, remote_port, codec_name, pt, octet_align) from SIP SDP."""
-    cm = re.search(r"c=IN IP6 ([^\r\n]+)", msg)
-    mm = re.search(r"m=audio (\d+) RTP/AVP ([^\r\n]+)", msg)
-    if not (cm and mm):
+    m_all = re.search(r"m=audio\s+(\d+)\s+RTP/AVPF?\s+([^\r\n]+)", msg)
+    if not m_all:
         return None
-    rip = cm.group(1).strip()
-    rport = int(mm.group(1))
-    pts = [int(x) for x in mm.group(2).split() if x.isdigit()]
+    rport = int(m_all.group(1))
+    pts = [int(x) for x in m_all.group(2).split() if x.isdigit()]
+    # Prefer media-level c=IN IP6 inside the m=audio section over session-level c=
+    audio_sec = msg[m_all.start():]
+    next_m = re.search(r"\r?\nm=", audio_sec[1:])
+    if next_m:
+        audio_sec = audio_sec[:1 + next_m.start()]
+    cm = re.search(r"c=IN IP6 ([^\r\n]+)", audio_sec) or re.search(r"c=IN IP6 ([^\r\n]+)", msg)
+    if not cm:
+        return None
+    rip = cm.group(1).strip().split()[0]
     rtpmap = {}
-    for m in re.finditer(r"a=rtpmap:(\d+)\s+([A-Za-z0-9_-]+)/(\d+)", msg, re.I):
+    for m in re.finditer(r"a=rtpmap:(\d+)\s+([A-Za-z0-9_-]+)/(\d+)", audio_sec, re.I):
         rtpmap[int(m.group(1))] = (m.group(2).upper(), int(m.group(3)))
     fmtp = {}
-    for m in re.finditer(r"a=fmtp:(\d+)\s+([^\r\n]+)", msg, re.I):
+    for m in re.finditer(r"a=fmtp:(\d+)\s+([^\r\n]+)", audio_sec, re.I):
         fmtp[int(m.group(1))] = m.group(2).lower()
-    for pt in pts:
-        name, _ = rtpmap.get(pt, ("AMR", 8000))
-        if name in ("AMR-WB", "AMR"):
+    # Priority: AMR-WB (oa=1 > oa=0) > AMR (oa=1 > oa=0) > PCMA (8) > PCMU (0)
+    cands = []
+    for idx, pt in enumerate(pts):
+        name, _ = rtpmap.get(pt, ("PCMA", 8000) if pt == 8 else ("PCMU", 8000) if pt == 0 else ("", 0))
+        if name == "AMR-WB":
             oa = 1 if "octet-align=1" in fmtp.get(pt, "") else 0
-            return (rip, rport, name, pt, oa)
+            cands.append((4 if oa else 3, -idx, name, pt, oa))
+        elif name == "AMR":
+            oa = 1 if "octet-align=1" in fmtp.get(pt, "") else 0
+            cands.append((2 if oa else 1, -idx, name, pt, oa))
+        elif name in ("PCMA", "PCMU"):
+            cands.append((0, -idx, name, pt, 1))
+    if cands:
+        cands.sort(reverse=True)
+        _, _, name, pt, oa = cands[0]
+        return (rip, rport, name, pt, oa)
     return (rip, rport, "AMR", pts[0] if pts else 96, 1)
+
+
+def summarize_sdp(sdp_text):
+    """Short one-line summary of SDP for diagnostic logging."""
+    if "v=0" not in sdp_text:
+        return ""
+    lines = []
+    for ln in sdp_text.splitlines():
+        s = ln.strip()
+        if s.startswith(("c=", "m=", "a=rtpmap:", "a=fmtp:", "a=curr:", "a=des:", "a=conf:", "a=send", "a=recv", "a=inactive")):
+            lines.append(s)
+    return " | ".join(lines[:12])
 
 class VolteDaemon:
     def __init__(self):
@@ -1036,7 +1240,8 @@ class VolteDaemon:
     # ------------------------------------------------------------------
     # SDP Builder & Audio Control
     # ------------------------------------------------------------------
-    def _build_sdp(self, rtp_port, offer_wb=True, pt_wb=104, pt_nb=96):
+    def _build_sdp(self, rtp_port, offer_wb=True, pt_wb=104, pt_nb=96, sess_id=None, sess_ver=1):
+        sid = sess_id or int(time.time())
         pts = f"{pt_wb} {pt_nb} 101" if offer_wb else f"{pt_nb} 101"
         wb_lines = (
             f"a=rtpmap:{pt_wb} AMR-WB/16000/1\r\n"
@@ -1044,7 +1249,7 @@ class VolteDaemon:
         ) if offer_wb else ""
         return (
             f"v=0\r\n"
-            f"o=- {int(time.time())} 1 IN IP6 {self.ue_ip6}\r\n"
+            f"o=- {sid} {sess_ver} IN IP6 {self.ue_ip6}\r\n"
             f"s=-\r\n"
             f"c=IN IP6 {self.ue_ip6}\r\n"
             f"b=AS:49\r\n"
@@ -1060,6 +1265,119 @@ class VolteDaemon:
             f"a=maxptime:240\r\n"
             f"a=sendrecv\r\n"
         )
+
+    def _build_sdp_answer(self, offer_sdp, rtp_port, sess_id, sess_ver):
+        """Build an RFC 3264 / 3GPP TS 24.229 compliant SDP answer matching an incoming offer."""
+        rsdp = parse_remote_sdp(offer_sdp)
+        if not rsdp:
+            return self._build_sdp(rtp_port, offer_wb=True, sess_id=sess_id, sess_ver=sess_ver)
+        _, rport, codec, pt, oa = rsdp
+        rate = 16000 if codec == "AMR-WB" else 8000
+
+        # Match telephone-event payload type if present in offer
+        te_pt = None
+        for m in re.finditer(r"a=rtpmap:(\d+)\s+telephone-event/(\d+)", offer_sdp, re.I):
+            if int(m.group(2)) == rate:
+                te_pt = int(m.group(1))
+                break
+        if te_pt is None:
+            m_any = re.search(r"a=rtpmap:(\d+)\s+telephone-event/(\d+)", offer_sdp, re.I)
+            if m_any:
+                te_pt = int(m_any.group(1))
+                te_rate = int(m_any.group(2))
+            else:
+                te_rate = rate
+        else:
+            te_rate = rate
+
+        # Direction matching per RFC 3264
+        if re.search(r"^a=inactive\b", offer_sdp, re.M):
+            dir_attr = "a=inactive"
+        elif re.search(r"^a=sendonly\b", offer_sdp, re.M):
+            dir_attr = "a=recvonly"
+        elif re.search(r"^a=recvonly\b", offer_sdp, re.M):
+            dir_attr = "a=sendonly"
+        else:
+            dir_attr = "a=sendrecv"
+
+        # 3GPP QoS precondition lines if offer uses preconditions (RFC 3312)
+        qos_lines = ""
+        if "a=des:qos" in offer_sdp or "a=curr:qos" in offer_sdp:
+            qos_lines = (
+                "a=curr:qos local sendrecv\r\n"
+                "a=curr:qos remote sendrecv\r\n"
+                "a=des:qos mandatory local sendrecv\r\n"
+                "a=des:qos optional remote sendrecv\r\n"
+            )
+
+        out_port = 0 if rport == 0 else rtp_port
+        pts_str = f"{pt} {te_pt}" if te_pt is not None else f"{pt}"
+        te_lines = (
+            f"a=rtpmap:{te_pt} telephone-event/{te_rate}\r\n"
+            f"a=fmtp:{te_pt} 0-15\r\n"
+        ) if te_pt is not None else ""
+
+        # Preserve exact number & order of m= lines from offer (reject non-audio lines with port 0)
+        m_lines = re.findall(r"^m=(\S+)\s+\d+\s+(\S+)\s+([^\r\n]+)", offer_sdp, re.M)
+        media_blocks = []
+        audio_done = False
+        for m_type, m_proto, m_fmts in m_lines:
+            if m_type.lower() == "audio" and not audio_done:
+                audio_done = True
+                if codec in ("AMR-WB", "AMR"):
+                    fmtp_oa = ";octet-align=1" if oa else ""
+                    codec_lines = (
+                        f"a=rtpmap:{pt} {codec}/{rate}/1\r\n"
+                        f"a=fmtp:{pt} mode-change-capability=2;max-red=0{fmtp_oa}\r\n"
+                    )
+                else:
+                    codec_lines = f"a=rtpmap:{pt} {codec}/8000\r\n"
+                media_blocks.append(
+                    f"m=audio {out_port} {m_proto} {pts_str}\r\n"
+                    f"b=AS:49\r\n"
+                    f"{codec_lines}"
+                    f"{te_lines}"
+                    f"a=ptime:20\r\n"
+                    f"a=maxptime:240\r\n"
+                    f"{qos_lines}"
+                    f"{dir_attr}\r\n"
+                )
+            else:
+                first_fmt = m_fmts.split()[0] if m_fmts.split() else "0"
+                media_blocks.append(f"m={m_type} 0 {m_proto} {first_fmt}\r\n")
+
+        if not media_blocks:
+            return self._build_sdp(rtp_port, offer_wb=(codec == "AMR-WB"), pt_wb=pt, pt_nb=pt, sess_id=sess_id, sess_ver=sess_ver)
+
+        return (
+            f"v=0\r\n"
+            f"o=- {sess_id} {sess_ver} IN IP6 {self.ue_ip6}\r\n"
+            f"s=-\r\n"
+            f"c=IN IP6 {self.ue_ip6}\r\n"
+            f"b=AS:49\r\n"
+            f"t=0 0\r\n"
+            + "".join(media_blocks)
+        )
+
+    def _ensure_media(self, c, rsdp):
+        """Start or retarget GStreamer voice bridge whenever remote RTP IP/port/codec changes."""
+        if not rsdp:
+            return
+        if rsdp[1] == 0:
+            if c.get("active_media") is not None:
+                LOG.info("Remote SDP set audio port=0 (hold); pausing GStreamer media")
+                self.voice.stop()
+                c["active_media"] = None
+            return
+        if c.get("active_media") == rsdp:
+            return
+        subprocess.run(f"ip -6 route replace {rsdp[0]}/128 dev {RMNET_IMS} src {self.ue_ip6}", shell=True, check=False)
+        self.voice.start(self.ue_ip6, self.rtp_port, rsdp[0], rsdp[1], rsdp[2], rsdp[3], rsdp[4])
+        if self.voice.active_info is not None:
+            c["active_media"] = rsdp
+            c["media_started"] = True
+        else:
+            c["active_media"] = None
 
     def _notify_desktop(self, title, body):
         try:
@@ -1090,7 +1408,8 @@ class VolteDaemon:
             br = "z9hG4bK" + uuid.uuid4().hex[:12]
             num_clean = re.sub(r"[\s()-]", "", number)
             target_uri = f"sip:{num_clean}@{self.domain};user=phone"
-            sdp = self._build_sdp(self.rtp_port, offer_wb=True)
+            sess_id = int(time.time())
+            sdp = self._build_sdp(self.rtp_port, offer_wb=True, sess_id=sess_id, sess_ver=1)
             inv = (
                 f"INVITE {target_uri} SIP/2.0\r\n"
                 f"Via: SIP/2.0/UDP [{self.ue_ip6}]:{self.port_c_ue};branch={br};rport\r\n"
@@ -1105,7 +1424,7 @@ class VolteDaemon:
                 f"P-Access-Network-Info: {self.pani}\r\n"
                 f"P-Preferred-Service: urn:urn-7:3gpp-service.ims.icsi.mmtel\r\n"
                 f'Accept-Contact: *;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"\r\n'
-                f"Supported: 100rel, timer, replaces\r\n"
+                f"Supported: 100rel, replaces\r\n"
                 f"Allow: INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, NOTIFY, OPTIONS\r\n"
                 f"Content-Type: application/sdp\r\n"
                 f"Content-Length: {len(sdp)}\r\n\r\n"
@@ -1116,7 +1435,9 @@ class VolteDaemon:
                 "call_id": cid, "local_tag": tag, "from_hdr": f"<{self.my_uri}>;tag={tag}",
                 "to_hdr": f"<{target_uri}>", "target_uri": target_uri,
                 "remote_contact": target_uri, "routes": [], "cseq": 1,
-                "inv_branch": br, "remote_sdp": None, "media_started": False,
+                "inv_branch": br, "remote_sdp": None, "remote_sdp_raw": "",
+                "active_media": None, "media_started": False,
+                "sdp_sess_id": sess_id, "sdp_ver": 1, "acked_rseq": set(),
                 "started_at": time.time(),
             }
             self.esp_send(inv)
@@ -1131,10 +1452,10 @@ class VolteDaemon:
             if not c or c["dir"] != "in" or c["state"] != "ringing":
                 return {"ok": False, "error": "No ringing incoming call"}
             rsdp = c["remote_sdp"]
-            offer_wb = bool(rsdp and rsdp[2] == "AMR-WB")
-            pt_wb = rsdp[3] if offer_wb else 104
-            pt_nb = rsdp[3] if (rsdp and rsdp[2] == "AMR") else 96
-            sdp = self._build_sdp(self.rtp_port, offer_wb=offer_wb, pt_wb=pt_wb, pt_nb=pt_nb)
+            sdp = self._build_sdp_answer(
+                c.get("remote_sdp_raw", ""), self.rtp_port,
+                c.get("sdp_sess_id", int(time.time())), c.get("sdp_ver", 1),
+            )
             rr_hdr = "".join(f"Record-Route: {x}\r\n" for x in c["orig_rr"])
             ok200 = (
                 f"SIP/2.0 200 OK\r\n"
@@ -1152,10 +1473,7 @@ class VolteDaemon:
             ).encode()
             self.esp_send(ok200, dport=c["rx_sport"], sport=c["rx_dport"])
             c["state"] = "active"
-            if rsdp:
-                subprocess.run(f"ip -6 route replace {rsdp[0]}/128 dev {RMNET_IMS} src {self.ue_ip6}", shell=True, check=False)
-                self.voice.start(self.ue_ip6, self.rtp_port, rsdp[0], rsdp[1], rsdp[2], rsdp[3], rsdp[4])
-                c["media_started"] = True
+            self._ensure_media(c, rsdp)
             LOG.info("Answered incoming call from %s", c["number"])
             self.mm1.on_sip_call_state(c["call_id"], c["number"], "active")
             return {"ok": True, "state": "active", "number": c["number"]}
@@ -1391,7 +1709,41 @@ class VolteDaemon:
                         self._notify_desktop(f"短信来自 {sender}", text[:140])
 
             elif method == "INVITE":
+                body_text = body.decode("utf-8", "replace")
+                ct = parse_hdr(hdr_text, "Content-Type")
+                LOG.info("SIP RX REQ: %s | CSeq=%s | CT=%s | SDP=%s", first, csq, ct, summarize_sdp(body_text))
                 with self.call_lock:
+                    # 1a. In-dialog re-INVITE for active/ringing call (e.g. codec/IP switch or hold/resume!)
+                    if self.call and self.call["call_id"] == cid:
+                        c = self.call
+                        to_full = to if ";tag=" in to else f"{to};tag={c['local_tag']}"
+                        c["sdp_ver"] = c.get("sdp_ver", 1) + 1
+                        if body_text and "v=0" in body_text:
+                            rsdp = parse_remote_sdp(body_text)
+                            c["remote_sdp_raw"] = body_text
+                            if rsdp:
+                                c["remote_sdp"] = rsdp
+                            ans_sdp = self._build_sdp_answer(body_text, self.rtp_port, c["sdp_sess_id"], c["sdp_ver"])
+                        else:
+                            rsdp = c.get("remote_sdp")
+                            ans_sdp = self._build_sdp(self.rtp_port, offer_wb=True, sess_id=c["sdp_sess_id"], sess_ver=c["sdp_ver"])
+                        se_hdr = parse_hdr(hdr_text, "Session-Expires")
+                        se_line = f"Session-Expires: {se_hdr}\r\n" if se_hdr else ""
+                        rr_hdr = "".join(f"Record-Route: {x}\r\n" for x in parse_all_hdrs(hdr_text, "Record-Route"))
+                        ok200 = (
+                            f"SIP/2.0 200 OK\r\n{via_lines}{rr_hdr}"
+                            f"From: {frm}\r\nTo: {to_full}\r\nCall-ID: {cid}\r\nCSeq: {csq}\r\n"
+                            f'Contact: <sip:{self.imsi}@[{self.ue_ip6}]:{self.port_s_ue}>;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"\r\n'
+                            f"{se_line}"
+                            f"Allow: INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, NOTIFY, OPTIONS\r\n"
+                            f"Content-Type: application/sdp\r\n"
+                            f"Content-Length: {len(ans_sdp)}\r\n\r\n{ans_sdp}"
+                        ).encode()
+                        self.esp_send(ok200, dport=sp, sport=dp)
+                        LOG.info("SIP TX: 200 OK to in-dialog re-INVITE (SDP=%s)", summarize_sdp(ans_sdp))
+                        self._ensure_media(c, rsdp)
+                        return
+
                     if self.call and self.call["state"] not in ("ended",):
                         busy = (
                             f"SIP/2.0 486 Busy Here\r\n{via_lines}From: {frm}\r\n"
@@ -1407,14 +1759,16 @@ class VolteDaemon:
                     mc = re.search(r"<([^>]+)>", c_hdr)
                     r_contact = mc.group(1) if mc else caller
                     orig_rr = split_route_list(parse_all_hdrs(hdr_text, "Record-Route"))
-                    rsdp = parse_remote_sdp(hdr_text + "\r\n\r\n" + body.decode("utf-8", "replace"))
+                    rsdp = parse_remote_sdp(body_text)
                     self.call = {
                         "dir": "in", "number": caller, "state": "ringing",
                         "call_id": cid, "local_tag": local_tag, "from_hdr": frm,
                         "to_hdr": to_full, "remote_contact": r_contact,
                         "routes": orig_rr, "orig_rr": orig_rr, "orig_vias": via_lines,
                         "orig_cseq": csq, "rx_sport": sp, "rx_dport": dp,
-                        "cseq": 1, "remote_sdp": rsdp, "media_started": False,
+                        "cseq": 1, "remote_sdp": rsdp, "remote_sdp_raw": body_text,
+                        "active_media": None, "media_started": False,
+                        "sdp_sess_id": int(time.time()), "sdp_ver": 1, "acked_rseq": set(),
                         "started_at": time.time(),
                     }
                     trying = (
@@ -1434,6 +1788,7 @@ class VolteDaemon:
                     self._notify_desktop("VoLTE 来电", f"来自 {caller}（运行 g9209-volte-ctl answer 接听）")
 
             elif method in ("BYE", "CANCEL"):
+                LOG.info("SIP RX REQ: %s | CSeq=%s | Reason=%s", first, csq, parse_hdr(hdr_text, "Reason"))
                 ok200 = (
                     f"SIP/2.0 200 OK\r\n{via_lines}From: {frm}\r\nTo: {to}\r\n"
                     f"Call-ID: {cid}\r\nCSeq: {csq}\r\nContent-Length: 0\r\n\r\n"
@@ -1446,7 +1801,48 @@ class VolteDaemon:
                         self.voice.stop()
                         self.call = None
 
-            elif method in ("OPTIONS", "NOTIFY", "UPDATE"):
+            elif method == "UPDATE":
+                body_text = body.decode("utf-8", "replace")
+                ct = parse_hdr(hdr_text, "Content-Type")
+                LOG.info("SIP RX REQ: %s | CSeq=%s | CT=%s | SDP=%s", first, csq, ct, summarize_sdp(body_text))
+                se_hdr = parse_hdr(hdr_text, "Session-Expires")
+                se_line = f"Session-Expires: {se_hdr}\r\n" if se_hdr else ""
+                with self.call_lock:
+                    c = self.call if (self.call and self.call["call_id"] == cid) else None
+                    if c and body_text and "v=0" in body_text:
+                        c["sdp_ver"] = c.get("sdp_ver", 1) + 1
+                        rsdp = parse_remote_sdp(body_text)
+                        c["remote_sdp_raw"] = body_text
+                        if rsdp:
+                            c["remote_sdp"] = rsdp
+                        ans_sdp = self._build_sdp_answer(body_text, self.rtp_port, c["sdp_sess_id"], c["sdp_ver"])
+                        ok200 = (
+                            f"SIP/2.0 200 OK\r\n{via_lines}From: {frm}\r\nTo: {to}\r\n"
+                            f"Call-ID: {cid}\r\nCSeq: {csq}\r\n"
+                            f'Contact: <sip:{self.imsi}@[{self.ue_ip6}]:{self.port_s_ue}>;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"\r\n'
+                            f"{se_line}"
+                            f"Allow: INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, NOTIFY, OPTIONS\r\n"
+                            f"Content-Type: application/sdp\r\n"
+                            f"Content-Length: {len(ans_sdp)}\r\n\r\n{ans_sdp}"
+                        ).encode()
+                        self.esp_send(ok200, dport=sp, sport=dp)
+                        LOG.info("SIP TX: 200 OK to UPDATE with SDP Answer (%s)", summarize_sdp(ans_sdp))
+                        self._ensure_media(c, rsdp)
+                    else:
+                        ok200 = (
+                            f"SIP/2.0 200 OK\r\n{via_lines}From: {frm}\r\nTo: {to}\r\n"
+                            f"Call-ID: {cid}\r\nCSeq: {csq}\r\n"
+                            f'Contact: <sip:{self.imsi}@[{self.ue_ip6}]:{self.port_s_ue}>;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"\r\n'
+                            f"{se_line}"
+                            f"Content-Length: 0\r\n\r\n"
+                        ).encode()
+                        self.esp_send(ok200, dport=sp, sport=dp)
+
+            elif method == "ACK":
+                LOG.info("SIP RX REQ: ACK | CSeq=%s", csq)
+
+            elif method in ("OPTIONS", "NOTIFY", "PRACK", "INFO"):
+                LOG.info("SIP RX REQ: %s | CSeq=%s", first, csq)
                 ok200 = (
                     f"SIP/2.0 200 OK\r\n{via_lines}From: {frm}\r\nTo: {to}\r\n"
                     f"Call-ID: {cid}\r\nCSeq: {csq}\r\nContent-Length: 0\r\n\r\n"
@@ -1475,33 +1871,41 @@ class VolteDaemon:
                 LOG.warning("SIP MESSAGE response: %s (CSeq=%s)", first, csq)
             return
 
+        body_text = body.decode("utf-8", "replace")
+        LOG.info(
+            "SIP RX RSP: %s | CSeq=%s | RSeq=%s | Req=%s | Reason=%s | SDP=%s",
+            first, csq, parse_hdr(hdr_text, "RSeq"), parse_hdr(hdr_text, "Require"),
+            parse_hdr(hdr_text, "Reason"), summarize_sdp(body_text),
+        )
+
         # Outgoing Call response
         with self.call_lock:
             c = self.call
             if not c or c["call_id"] != cid:
                 return
             t_h = parse_hdr(hdr_text, "To")
-            if t_h:
+            if t_h and "INVITE" in csq:
                 c["to_hdr"] = t_h
             c_h = parse_hdr(hdr_text, "Contact")
-            if c_h:
+            if c_h and "INVITE" in csq:
                 mc = re.search(r"<([^>]+)>", c_h)
                 if mc:
                     c["remote_contact"] = mc.group(1)
             rr_uris = split_route_list(parse_all_hdrs(hdr_text, "Record-Route"))
-            if rr_uris:
+            if rr_uris and "INVITE" in csq:
                 c["routes"] = list(reversed(rr_uris))
 
-            rsdp = parse_remote_sdp(hdr_text + "\r\n\r\n" + body.decode("utf-8", "replace"))
+            rsdp = parse_remote_sdp(body_text) if body_text else None
             if rsdp:
                 c["remote_sdp"] = rsdp
-                subprocess.run(f"ip -6 route replace {rsdp[0]}/128 dev {RMNET_IMS} src {self.ue_ip6}", shell=True, check=False)
+                c["remote_sdp_raw"] = body_text
 
             rseq = parse_hdr(hdr_text, "RSeq")
             if 101 <= code <= 199 and "INVITE" in csq:
                 c["state"] = "ringing"
                 self.mm1.on_sip_call_state(cid, c["number"], "ringing")
-                if rseq:
+                if rseq and rseq not in c.setdefault("acked_rseq", set()):
+                    c["acked_rseq"].add(rseq)
                     c["cseq"] += 1
                     pr_br = "z9hG4bK" + uuid.uuid4().hex[:12]
                     prack = (
@@ -1511,12 +1915,15 @@ class VolteDaemon:
                         f"{self._route_line(c['routes'])}"
                         f"From: {c['from_hdr']}\r\nTo: {c['to_hdr']}\r\n"
                         f"Call-ID: {cid}\r\nCSeq: {c['cseq']} PRACK\r\n"
-                        f"RAck: {rseq} {csq}\r\nContent-Length: 0\r\n\r\n"
+                        f"RAck: {rseq} {csq}\r\n"
+                        f'Contact: <sip:{self.imsi}@[{self.ue_ip6}]:{self.port_s_ue}>;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"\r\n'
+                        f"P-Access-Network-Info: {self.pani}\r\n"
+                        f"Content-Length: 0\r\n\r\n"
                     ).encode()
                     self.esp_send(prack)
-                if rsdp and not c["media_started"]:
-                    self.voice.start(self.ue_ip6, self.rtp_port, rsdp[0], rsdp[1], rsdp[2], rsdp[3], rsdp[4])
-                    c["media_started"] = True
+                    LOG.info("SIP TX: PRACK (CSeq=%d, RAck=%s %s)", c["cseq"], rseq, csq)
+                if rsdp:
+                    self._ensure_media(c, rsdp)
             elif code == 200 and "INVITE" in csq:
                 ack_br = "z9hG4bK" + uuid.uuid4().hex[:12]
                 ack = (
@@ -1534,12 +1941,21 @@ class VolteDaemon:
                     c["state"] = "active"
                     LOG.info("Call to %s ANSWERED (200 OK -> ACK sent)!", c["number"])
                     self.mm1.on_sip_call_state(cid, c["number"], "active")
-                if c["remote_sdp"] and not c["media_started"]:
-                    rs = c["remote_sdp"]
-                    self.voice.start(self.ue_ip6, self.rtp_port, rs[0], rs[1], rs[2], rs[3], rs[4])
-                    c["media_started"] = True
+                if rsdp or c.get("remote_sdp"):
+                    self._ensure_media(c, rsdp or c.get("remote_sdp"))
             elif code >= 300 and "INVITE" in csq:
-                LOG.warning("Call to %s rejected: %s", c["number"], first)
+                # RFC 3261 §17.1.1.3: ACK non-2xx final response using original INVITE branch
+                ack_err = (
+                    f"ACK {c['target_uri']} SIP/2.0\r\n"
+                    f"Via: SIP/2.0/UDP [{self.ue_ip6}]:{self.port_c_ue};branch={c['inv_branch']};rport\r\n"
+                    f"Max-Forwards: 70\r\n"
+                    f"Route: <sip:[{self.pcscf}]:{self.port_s_srv};lr>, {self.service_route}\r\n"
+                    f"From: {c['from_hdr']}\r\nTo: {c['to_hdr']}\r\n"
+                    f"Call-ID: {cid}\r\nCSeq: 1 ACK\r\n"
+                    f"Content-Length: 0\r\n\r\n"
+                ).encode()
+                self.esp_send(ack_err)
+                LOG.warning("Call to %s rejected: %s (Reason=%s)", c["number"], first, parse_hdr(hdr_text, "Reason"))
                 self.mm1.on_sip_call_state(cid, c["number"], "terminated", reason=MM_CALL_REASON_REFUSED_OR_BUSY)
                 self.voice.stop()
                 self.call = None
