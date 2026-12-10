@@ -1,0 +1,107 @@
+# IOMMU 重复映射修复（exynos_iommu_map_identity 幂等化）
+#
+# 应用：
+#   cd src/g9209-inst && patch -p1 < ../../docs/IOMMU重复映射修复-20261211.patch
+#   （或 git apply --directory=src/g9209-inst ../../docs/IOMMU重复映射修复-20261211.patch）
+# 说明：src/g9209-inst/ 在 .gitignore 里（第 24 行），所以内核源码改动不会出现在
+#       git status 中；此 patch 是该改动的唯一可携带形式。
+# 涉及文件：drivers/iommu/exynos-iommu.c（只改 exynos_iommu_map_identity 一个函数）
+#
+--- a/drivers/iommu/exynos-iommu.c
++++ b/drivers/iommu/exynos-iommu.c
+@@ -1274,24 +1274,89 @@
+  *
+  * Used by the display driver to keep the bootloader's framebuffer readable
+  * after the SYSMMUs start translating.  Mirrors the vendor iovmm_map_oto().
++ *
++ * The master calls this from its atomic_enable() hook, i.e. once per display
++ * off->on cycle, while the IOMMU domain - and with it the mapping installed
++ * by the previous call - outlives the master's disable, system suspend and
++ * resume.  The function is therefore idempotent: sections that already
++ * translate one-to-one are left untouched instead of being mapped a second
++ * time, which exynos_iommu_map() rejects with -EADDRINUSE and a WARNING
++ * ("Trying mapping on 1MiB@... that is mapped").
++ *
++ * The page table is the only bookkeeping used here on purpose - a cached
++ * "already mapped" flag would go stale as soon as the domain is torn down
++ * and rebuilt (drm_iommu_detach/attach, driver unbind/rebind).
++ *
++ * Return: 0 if the whole range translates one-to-one, -ENODEV if no IOMMU
++ * domain is attached to @master, -EBUSY if a section already belongs to
++ * somebody else, or the error of the first failed iommu_map().
+  */
+ int exynos_iommu_map_identity(struct device *master, phys_addr_t phys,
+ 			      size_t size)
+ {
+ 	struct exynos_iommu_owner *owner = dev_iommu_priv_get(master);
+-	phys_addr_t start, end;
+-	int ret;
++	struct exynos_iommu_domain *domain;
++	phys_addr_t start, end, addr;
++	unsigned int mapped = 0, skipped = 0;
++	unsigned long flags;
++	int ret = 0;
+ 
+ 	if (!owner || !owner->domain)
+ 		return -ENODEV;
+ 
++	/* An identity domain translates everything already and has no page table */
++	if (owner->domain->type == IOMMU_DOMAIN_IDENTITY)
++		return 0;
++
++	domain = to_exynos_domain(owner->domain);
++
+ 	start = ALIGN_DOWN(phys, SZ_2M);
+ 	end = ALIGN(phys + size, SZ_2M);
+ 
+-	ret = iommu_map(owner->domain, start, start, end - start,
+-			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+-	pr_emerg("IOMMU: map_identity %s phys=%pa start=%pa size=%#zx ret=%d\n",
+-		 dev_name(master), &phys, &start, (size_t)(end - start), ret);
++	/*
++	 * Map one hardware section at a time so that a range which is already
++	 * (partially) mapped can be completed instead of failing as a whole.
++	 */
++	for (addr = start; addr < end; addr += SECT_SIZE) {
++		bool identity, covered;
++		sysmmu_pte_t *ent;
++		int err;
++
++		spin_lock_irqsave(&domain->pgtablelock, flags);
++		ent = section_entry(domain->pgtable, addr);
++		identity = lv1ent_section(ent) && section_phys(ent) == addr;
++		covered = !lv1ent_fault(ent);
++		spin_unlock_irqrestore(&domain->pgtablelock, flags);
++
++		if (identity) {
++			skipped++;
++			continue;
++		}
++
++		if (covered) {
++			dev_warn_ratelimited(master,
++					     "identity map: %pa is already in use\n",
++					     &addr);
++			if (!ret)
++				ret = -EBUSY;
++			continue;
++		}
++
++		err = iommu_map(owner->domain, addr, addr, SECT_SIZE,
++				IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
++		if (err) {
++			dev_err(master, "identity map: failed (%d) to map %pa\n",
++				err, &addr);
++			if (!ret)
++				ret = err;
++			continue;
++		}
++		mapped++;
++	}
++
++	pr_emerg("IOMMU: map_identity %s phys=%pa size=%#zx mapped=%u skipped=%u ret=%d\n",
++		 dev_name(master), &phys, (size_t)(end - start), mapped,
++		 skipped, ret);
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(exynos_iommu_map_identity);
