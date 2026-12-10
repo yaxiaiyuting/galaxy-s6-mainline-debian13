@@ -227,6 +227,7 @@ S-Boot 从 EL1 进入 Linux，不配 `CNTVOFF_EL2`，而 `CNTVOFF` 只有 EL2 �
 | B | 数百条 `msgbuf_query_dcmd: Timeout` | 固件 MSGBUF 失步 | `docs/WiFi第二次故障-B型固件挂死与自动恢复-20261117.md` |
 | C | `IRQ57: set affinity failed(-22)` | CPU 热插拔打断 PCI-MSI 亲和性 | `docs/WiFi第三次故障-CPU热插拔打断MSI-Three故障型总结-20261119.md` |
 | D | 每天几十次自断连 | NetworkManager MAC 随机化 | `docs/WiFi第四型-NM的MAC随机化导致自我断连-20261122.md` |
+| **E** | 连不上，NM 报 `ssid-not-found`；`msgbuf_query_dcmd: Timeout` 刷屏，但 `carrier` 仍是 1 | **固件 MSGBUF 失步 + 看门狗判据错误**（v3 见 carrier=1 就早退，从未执行过恢复） | `docs/WiFi第五型-固件失步叠加看门狗缺陷与共享时钟事故-20261210.md` |
 
 ### 5. GPU（panfrost）—— 电源域不能断电
 
@@ -372,12 +373,17 @@ g9209-headless-off    # 恢复：供电回来 + 重绑 stmfts + 点亮背光 + u
    MGLRU 只能走 `look_around()` 回退路径。
 5. **`tsp_io` / `tsp_avdd` 仍是占位轨** —— 应改成真正的 S2MPS15 LDO15 / S2MPB02 LDO17
    regulator，让 `stmfts` 的 `power_off/power_on` 有电气意义，不再依赖用户态脚本。
+6. **`exynos7420-pcie` remove 会关掉共享时钟，把 UFS 搞崩** —— `sclk_phy_fsys1` 是
+   PCIe PHY 与 UFS PHY **共享**的时钟（同 `CMU_FSYS1`）。unbind `157b0000.pcie` 时驱动
+   把它 `clk_disable_unprepare()` 掉，UFS PHY 失去参考时钟 → `DME_LINKSTARTUP` 全失败 →
+   HBA error → 根分区只读。**在修好之前绝对不要 unbind 这个 PCIe 控制器。**
+   详见 `docs/WiFi第五型-固件失步叠加看门狗缺陷与共享时钟事故-20261210.md` §四。
 
 ### 适配中
 
-6. **摄像头** —— 施工蓝图已完成，P1 高可行，尚未开始编码。
-7. **指纹** —— 施工蓝图已完成，P2 中高风险（TZPC 硬锁 + Trustonic 桥接逆向），尚未开始。
-8. **双卡 DSDS** —— 双卡零锁识别已通过，但 DSDS 并发驻网未做完整验证。
+7. **摄像头** —— 施工蓝图已完成，P1 高可行，尚未开始编码。
+8. **指纹** —— 施工蓝图已完成，P2 中高风险（TZPC 硬锁 + Trustonic 桥接逆向），尚未开始。
+9. **双卡 DSDS** —— 双卡零锁识别已通过，但 DSDS 并发驻网未做完整验证。
 
 ---
 
