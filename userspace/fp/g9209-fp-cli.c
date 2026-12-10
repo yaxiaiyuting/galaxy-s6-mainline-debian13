@@ -9,6 +9,7 @@
 #include "bauth_client.h"
 
 static struct bauth_ctx *g_ctx;
+static bool g_machine;
 
 static void on_sigint(int sig)
 {
@@ -20,6 +21,11 @@ static void on_sigint(int sig)
 static void on_event(const char *ev, uint32_t a1, uint32_t a2, void *user)
 {
 	(void)user;
+	if (g_machine) {
+		printf("EV %s %u %u\n", ev, a1, a2);
+		fflush(stdout);
+		return;
+	}
 	if (strcmp(ev, "wait_finger") == 0) {
 		printf(">>> Please place finger on sensor... (Ctrl-C to cancel)\n");
 		fflush(stdout);
@@ -44,7 +50,7 @@ static void on_event(const char *ev, uint32_t a1, uint32_t a2, void *user)
 static void usage(const char *prog)
 {
 	fprintf(stderr,
-		"Usage: %s [-v] [-d store_dir] <cmd> [args]\n"
+		"Usage: %s [-v|-q] [-m] [-d store_dir] [-u user_id] <cmd> [args]\n"
 		"Commands:\n"
 		"  probe            Open TZ session, TypeCheck, and Prepare (calibrate)\n"
 		"  recalib          Force fresh BAuth_Prepare calibration\n"
@@ -66,6 +72,10 @@ int main(int argc, char **argv)
 		if (strcmp(argv[argi], "-v") == 0) {
 			verbose = true;
 		} else if (strcmp(argv[argi], "-q") == 0) {
+			verbose = false;
+		} else if (strcmp(argv[argi], "-m") == 0 ||
+			   strcmp(argv[argi], "--machine") == 0) {
+			g_machine = true;
 			verbose = false;
 		} else if (strcmp(argv[argi], "-d") == 0 && argi + 1 < argc) {
 			store_dir = argv[++argi];
@@ -89,7 +99,12 @@ int main(int argc, char **argv)
 
 	g_ctx = bauth_open(store_dir, verbose);
 	if (!g_ctx) {
-		fprintf(stderr, "FAILED to open BAuth TZ session / /dev/vfsspi\n");
+		if (g_machine) {
+			printf("ERR open_failed\n");
+			fflush(stdout);
+		} else {
+			fprintf(stderr, "FAILED to open BAuth TZ session / /dev/vfsspi\n");
+		}
 		return 1;
 	}
 	bauth_set_event_cb(g_ctx, on_event, NULL);
@@ -97,10 +112,16 @@ int main(int argc, char **argv)
 	if (strcmp(cmd, "probe") == 0 || strcmp(cmd, "recalib") == 0) {
 		uint32_t stype = 0;
 		ret = bauth_type_check(g_ctx, &stype);
-		printf("TypeCheck: ret=%d sensor_type=%u\n", ret, stype);
+		if (!g_machine)
+			printf("TypeCheck: ret=%d sensor_type=%u\n", ret, stype);
 
 		ret = bauth_prepare(g_ctx, strcmp(cmd, "recalib") == 0);
-		printf("Prepare: ret=%d (0x%x)\n", ret, ret);
+		if (g_machine) {
+			printf("DONE probe %d %u\n", ret, stype);
+			fflush(stdout);
+		} else {
+			printf("Prepare: ret=%d (0x%x)\n", ret, ret);
+		}
 	} else if (strcmp(cmd, "gate6") == 0) {
 		uint32_t stype = 0;
 		ret = bauth_type_check(g_ctx, &stype);
@@ -118,23 +139,45 @@ int main(int argc, char **argv)
 
 		ret = bauth_prepare(g_ctx, false);
 		if (ret != 0) {
-			fprintf(stderr, "Prepare failed: %d\n", ret);
+			if (g_machine) {
+				printf("DONE enroll %d 0\n", ret);
+				fflush(stdout);
+			} else {
+				fprintf(stderr, "Prepare failed: %d\n", ret);
+			}
 		} else {
-			printf("Starting enrollment for user='%s' finger=%u...\n", user_id, finger_id);
+			if (!g_machine)
+				printf("Starting enrollment for user='%s' finger=%u...\n", user_id, finger_id);
 			ret = bauth_enroll(g_ctx, user_id, finger_id, &tmpl_len);
-			printf("Enroll finished: ret=%d tmpl_len=%u\n", ret, tmpl_len);
+			if (g_machine) {
+				printf("DONE enroll %d %u\n", ret, tmpl_len);
+				fflush(stdout);
+			} else {
+				printf("Enroll finished: ret=%d tmpl_len=%u\n", ret, tmpl_len);
+			}
 		}
 	} else if (strcmp(cmd, "identify") == 0) {
 		uint32_t matched = 0, quality = 0;
 
 		ret = bauth_prepare(g_ctx, false);
 		if (ret != 0) {
-			fprintf(stderr, "Prepare failed: %d\n", ret);
+			if (g_machine) {
+				printf("DONE identify %d 0 0\n", ret);
+				fflush(stdout);
+			} else {
+				fprintf(stderr, "Prepare failed: %d\n", ret);
+			}
 		} else {
-			printf("Starting identify for user='%s'...\n", user_id);
+			if (!g_machine)
+				printf("Starting identify for user='%s'...\n", user_id);
 			ret = bauth_identify(g_ctx, user_id, &matched, &quality);
-			printf("Identify finished: ret=%d matched_finger_id=%u quality=0x%x\n",
-			       ret, matched, quality);
+			if (g_machine) {
+				printf("DONE identify %d %u %u\n", ret, matched, quality);
+				fflush(stdout);
+			} else {
+				printf("Identify finished: ret=%d matched_finger_id=%u quality=0x%x\n",
+				       ret, matched, quality);
+			}
 		}
 	} else {
 		usage(argv[0]);

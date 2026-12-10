@@ -1,0 +1,1 @@
+obj-m += vfs7xxx-pwr.o

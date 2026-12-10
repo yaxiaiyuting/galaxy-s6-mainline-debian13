@@ -101,14 +101,13 @@ fi
 
 # --- 触发触摸屏 / 触摸键重新 probe ---
 sleep 0.3
-for dev in 2-0049 3-0049 4-0049 5-0049; do
-    d=${dev#*-}
-    bus=${dev%-*}
-    if [ -d /sys/bus/i2c/devices/$dev ]; then
-        echo "$dev" > /sys/bus/i2c/drivers/stmfts/unbind 2>/dev/null || true
-        sleep 0.2
-        echo "$dev" > /sys/bus/i2c/drivers/stmfts/bind 2>/dev/null || true
-    fi
+for node in /sys/bus/i2c/devices/*-0049; do
+    [ -r "$node/of_node/compatible" ] || continue
+    tr '\0' '\n' < "$node/of_node/compatible" | grep -Fxq 'st,stmfts' || continue
+    dev=${node##*/}
+    echo "$dev" > /sys/bus/i2c/drivers/stmfts/unbind 2>/dev/null || true
+    sleep 0.2
+    echo "$dev" > /sys/bus/i2c/drivers/stmfts/bind 2>/dev/null || true
 done
 for dev in 0-0020; do
     if [ -d /sys/bus/i2c/devices/$dev ]; then

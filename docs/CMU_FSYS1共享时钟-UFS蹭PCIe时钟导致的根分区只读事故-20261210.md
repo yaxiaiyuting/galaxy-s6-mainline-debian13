@@ -1,4 +1,10 @@
-# CMU_FSYS1 共享时钟事故：UFS 蹭 PCIe 的 `sclk_phy_fsys1`，unbind PCIe 就打死根分区
+# CMU_FSYS1 共享时钟事故：`pcie1` 时钟 ID 撞号导致 unbind PCIe 打死 UFS
+
+> **⚠️ 初版结论已更正。** 本文最初判断为「UFS 蹭用 PCIe 的 `sclk_phy_fsys1`」，
+> 经逐项核对真机 `clk_summary` / DTB / `exynos7-clk.h` / 原厂 `vendor-clk-exynos7420.c`，
+> 该判断有误。真实根因是 **三处叠加**（DTS 时钟 ID 撞号 + 门控掩码混入 UFS BTS 位 +
+> MSI 排空读错寄存器），完整复盘与修复见 **§十**。
+> 文件名沿用旧称以便既有链接不失效。
 
 **日期**：2026-12-10
 **触发操作**：`echo 157b0000.pcie > /sys/bus/platform/drivers/exynos7420-pcie/unbind`
@@ -323,3 +329,42 @@ echo 157b0000.pcie > /sys/bus/platform/drivers/exynos7420-pcie/bind   # 再绑�
    UFS 上的系统里，任何 PCIe/PHY/时钟相关的实验都要先想清楚爆炸半径。
 4. **强制重启是最后手段且有效**：根分区只读时 `sync` 会失败，
    直接 `echo b > /proc/sysrq-trigger` 即可，文件系统本身没坏（重启后 `fsck` 未报错）。
+
+---
+
+## 十、2026-12-10 深入复盘更正与彻底修复（内核 `#15`）
+
+对真机正常启动态 `clk_summary`、DTB 反编译、`exynos7-clk.h` 及原厂 `vendor-clk-exynos7420.c` 逐项核对后，发现上文初版分析中「UFS 蹭 `sclk_phy_fsys1`」存在**两处偏差**，真实根因由**三处叠加 bug** 构成，现已全部修复：
+
+### 1. 真实根因 1：DTS 时钟 provider 与 ID 错配撞号（最直接诱因）
+
+- 本板因 `CMU_TOP1 (0x105e0000)` 读 `+0x000` 触发 SEA，已将其 `disabled`/删除，并用板级 `fixed-clock` 桩（`fsys1_aclk200` / `fsys1_phy` / `fsys1_phy26m`）替代；因此 `clk_summary` 中的 `sclk_phy_fsys1` 原本就是无硬件门控的固定时钟桩，**正常工作时 `enable_cnt` 本就是 `0`**。
+- 原 `exynos7420-zeroflte.dts` 的 `pcie1` 节点误写了：
+  ```dts
+  clocks = <&clock_fsys1 CLK_ACLK_FSYS1_200>,      /* TOP1 ID 10 → FSYS1 ID 10 = PHYCLK_UFS20_TX0_SYMBOL_USER */
+           <&clock_fsys1 CLK_SCLK_PHY_FSYS1>,      /* TOP1 ID 11 → FSYS1 ID 11 = OSCCLK_PHY_CLKOUT_EMBEDDED_COMBO_PHY */
+           <&clock_fsys1 CLK_SCLK_PHY_FSYS1_26M>;  /* TOP1 ID 12 → FSYS1 ID 12 = SCLK_COMBO_PHY_EMBEDDED_26M */
+  ```
+- 主线 `ufs_phy` 未声明 ID 11（`OSCCLK_PHY_CLKOUT_EMBEDDED_COMBO_PHY`，`ENABLE_SCLK_FSYS12` bit 4，原厂 UFS `ref_clk_1`），仅靠 `CLK_IGNORE_UNUSED` 维持开启；但撞号后 `157b0000.pcie` 成了它的**唯一 CCF 持有者**（`enable_cnt=1`）。一旦 unbind `157b0000.pcie`，devres 把它 `1→0` 并清零 `ENABLE_SCLK_FSYS12[4]`，瞬间切断 UFS Combo PHY 24 MHz 晶振时钟。
+
+### 2. 真实根因 2：`pci-exynos7420.c` 门控掩码误包含两个 UFS BTS 时钟位
+
+核对 `vendor-clk-exynos7420.c:2739-2765`：
+- `ENABLE_ACLK_FSYS1 BIT(18)` = `aclk_bts_embedded`（**UFS**，WiFi1 是 `BIT(17)`）
+- `ENABLE_PCLK_FSYS1 BIT(27)` = `pclk_bts_embedded`（**UFS**，WiFi1 是 `BIT(26)`）
+
+`exynos7420_pcie_remove()` 调用 `exynos7420_pcie_gates_set(ep, false)` 时把这两个 UFS BTS 时钟位一并清零。
+
+### 3. 顺带发现的 WiFi B 型根因：`exynos7420_pcie_irq_handler()` MSI 循环读错寄存器
+
+`exynos7420_pcie_host_init()` 在 **`IRQ_EN_LEVEL`** 中使能了 `EXYNOS7420_PCIE_IRQ_MSI_ENABLE (BIT(1))`，但中断处理循环中误读并清除了 **`IRQ_PULSE`** 而非 **`IRQ_LEVEL`**，导致密集 MSI 期间漏采二次 MSI，诱发 `brcmfmac` MSGBUF 环失步（`msgbuf_query_dcmd: Timeout`）。
+
+### 4. 已落地的 4 项修复（内核 `7.4.0-rc5-dirty-camera #15`）
+
+1. `arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts`：`pcie1` 改为引用板级固定时钟桩 `<&fsys1_aclk200>, <&fsys1_phy>, <&fsys1_phy26m>`（与 `pcie0` 对齐，且 DTB 缩小 12 B 至 `40,771 B`）。
+2. `drivers/clk/samsung/clk-exynos7.c`：`OSCCLK_PHY_CLKOUT_EMBEDDED_COMBO_PHY` 由 `CLK_IGNORE_UNUSED` 升级为 **`CLK_IS_CRITICAL`**，永久禁止关闭 UFS 24 MHz 晶振时钟。
+3. `drivers/pci/controller/dwc/pci-exynos7420.c`：
+   - 从 `EXYNOS7420_FSYS1_PCIE_ACLK_GATES` / `PCLK_GATES` 移除 UFS 专属的 `BIT(18)` 与 `BIT(27)`（至此 `CMU_FSYS1` 内 WiFi1 与 UFS 门控位 100% 互斥）；
+   - `exynos7420_pcie_irq_handler()` MSI 排空循环改读/清 **`EXYNOS7420_PCIE_IRQ_LEVEL`**；
+   - `exynos7420_pcie_remove()` 在拉低 `PERST` 前补齐 `exynos7420_pcie_stop_link()`。
+4. `device-config/wifi-recover.sh` v4 已部署到 `/usr/local/bin/wifi-recover.sh`（SHA256 一致）。

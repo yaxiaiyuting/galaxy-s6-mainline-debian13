@@ -1096,17 +1096,22 @@ int bauth_identify(struct bauth_ctx *ctx, const char *user_id,
 		opcode = out[0];
 		timeout_ms = out[2];
 		quality = out[3];
-		match_id = out[4];
-		match_info2 = out[5];
+		match_info2 = out[4]; /* match score (e.g. 95..160 on match, 0 on fail) */
+		match_id = out[5];    /* matched template finger_idx (1..4) */
 		upd_len = out[0x300E];
 		if (upd_len > 0 && upd_len <= BAUTH_TMPL_MAX)
 			memcpy(upd_tmpl, out + 0x0E, upd_len);
 
-		blog(ctx, "BAuth_Identify_Do -> ret=%d op=%u timeout=%u match_id=%u info2=%u quality=0x%x upd_len=%u",
-		     ret, opcode, timeout_ms, match_id, match_info2, quality, upd_len);
+		blog(ctx, "BAuth_Identify_Do -> ret=%d op=%u timeout=%u score=%u finger_id=%u quality=0x%x upd_len=%u",
+		     ret, opcode, timeout_ms, match_info2, match_id, quality, upd_len);
 
 		chk = check_opcode(ctx, &opcode, ret, 2, 1, timeout_ms);
 	} while (chk == 0);
+
+	/* If TA returned ret=0 without slot in out[5], fall back to out[4] if 1..4 */
+	if (ret == 0 && !(match_id >= 1 && match_id <= 4) &&
+	    (match_info2 >= 1 && match_info2 <= 4))
+		match_id = match_info2;
 
 	/* Adaptive template update */
 	if (match_id >= 1 && match_id <= 4 && upd_len > 0 && validate_bauth_blob(upd_tmpl, upd_len)) {

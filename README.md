@@ -10,15 +10,18 @@
 
 ## 🎯 一句话现状
 
-**手机该有的功能，除了摄像头和指纹（正在适配），已经全部能用。**
+**通话、短信、4G、VoLTE、指纹（录入 + 识别）、前摄预览全部打通。只剩后摄在适配。**
 
 - ✅ **外挂基带全线打通** —— HSIC + PCIe/MHI，电信 4G LTE 实网、**VoLTE 双向高清通话**、
   SMS-over-IMS、多星座 GNSS，连续拷机 4 小时 41 分钟零崩溃
 - ✅ **音频全线打通** —— WM1840(CS47L85) + MAX98505，物理外放、听筒、主麦/副麦/耳机麦，
   麦克风 SNR > 40 dB
 - ✅ **桌面电话/短信** —— Debian 官方 `gnome-calls` + `chatty`，来电直达桌面
-- 🚧 **摄像头** —— 施工蓝图已出，P1 高可行（先攻前摄 S5K4E6 直连 CSIS1 + libcamera SoftISP）
-- 🚧 **指纹** —— 施工蓝图已出，P2 中高风险（需移植 `gud-exynos7420` + 逆向 Trustonic 桥接）
+- ✅ **前摄** —— S5K4E6 EVT1 直连 CSIS1/FLITE1，已验证 RAW10、libcamera SoftISP 彩色输出和 GNOME 相机预览
+- ✅ **指纹全链路打通** —— `gud-exynos7420` + VFS7xxx + Trustonic `t-base-302A` → `fprintd`
+  → `pam_fprintd` → GTK4 图形界面，**真机录入 + 识别通过**（匹配分数 95/124/160）
+- ✅ **蓝牙** —— BCM4358 UART，`hci0` UP RUNNING，出厂 MAC 恢复
+- ✅ **熄屏唤醒** —— `powerkeyd` v4：电源键/Home 键可靠唤醒，与 Mutter / logind 无竞态
 
 ---
 
@@ -53,16 +56,19 @@
 | **通话音频** | ✅ | WM1840 AIF2 ↔ 基带 C2C，FLL2/ASYNCCLK_1 8/16 kHz + ASRC1 双向换率 |
 | **麦克风** | ✅ | DMIC 主麦 + MICVDD 电荷泵，1 kHz 环回 SNR > 40 dB |
 | **桌面电话/短信** | ✅ | `gnome-calls` 48.2 + `chatty` 0.8.7 + `callaudiod`，ModemManager1 D-Bus 桥接 |
+| **指纹** | ✅ **全链路** | VFS7xxx + Trustonic `t-base-302A` + `fprintd` + PAM + GTK4 GUI，录入/识别真机通过 |
+| **蓝牙** | ✅ | BCM4358 UART，`hci0` UP RUNNING，`gpioset` v1/v2 自适应 |
+| **熄屏唤醒** | ✅ | `powerkeyd` v4（DRM dpms 自动识别 + `poll` + Home 键 + logind 让权） |
 
 ### 正在适配中
 
 | 功能 | 状态 | 计划 |
 |---|---|---|
-| **摄像头** | 🚧 P1 高可行 | 前摄 `S5K4E6` 直连 `CSIS1/BNS_B`（零 C2 依赖）+ `libcamera 0.4.0 SoftISP` → 再攻后摄 `IMX240`/`S5K2P2` + `73C2` Companion ISP |
-| **指纹** | 🚧 P2 中高风险 | 先做 `MC_FC_INFO` CPU0 冒烟测试确认 `t-base-302A` 存活 → 移植 `gud-exynos7420` → 逆向 `libbauthtzcommon.so` 对接 `fprintd` |
+| **后摄** | 🚧 适配中 | `S5K2P2 Rev. 3` + `S5C73C2 EVT1` + `AK7345` 对焦 + Rumba 防抖；Rev.3 主初始化表与九个模式表已导出，出图/对焦/防抖待联调 |
 
-> 两大子系统的寄存器级施工蓝图已完整产出（含闭源库 Ghidra 反编译、16 条 `BAuth_*` TCI
-> 结构体、三颗 Sensor 固件寄存器表、`S5C73C2` SPI1 加载协议），见 [文档索引](#-文档索引)。
+> 前摄与指纹已全部打通。后摄的寄存器级施工蓝图见
+> `docs/摄像头与指纹子系统深度拆解与施工蓝图-20261209.md`
+> （含闭源库 Ghidra 反编译、16 条 `BAuth_*` TCI 结构体、`S5C73C2` SPI1 加载协议）。
 
 ### 桌面与系统
 
@@ -72,7 +78,7 @@
 | **GNOME 48** | ✅ | gnome-shell 48.7 + mutter 48.7 + Mesa 25.0.7，**Wayland** 会话 |
 | **无头模式** | ✅ | `g9209-headless-on/off`：熄屏 + 触摸断电 + 停合成器，`MemAvailable` 204 MB → **2438 MB** |
 | **zram 多级压缩** | ✅ | 主 lz4 + 二级 lz4hc，冷页重压缩实测 −20.5% |
-| **蓝牙** | ✅ | UART 传输层已移植 |
+| **蓝牙** | ✅ | BCM4358 over UART；`hci0` UP RUNNING，出厂 MAC `43:58:A3:00:1F:AC` |
 
 ---
 
@@ -126,39 +132,140 @@
 
 ---
 
+## 🆕 2026-12-11 系统修复与指纹落地
+
+详见 `docs/系统修复与指纹子系统全链路落地报告-20261211.md`。
+
+### 1. 熄屏唤醒：按电源键闪一下就回黑屏
+
+**四处缺陷叠加**：
+
+1. **DPMS 路径过时** —— `powerkeyd.c` 硬编码 `/sys/class/drm/card0-VGA-1/dpms`，
+   而 7.4 的 Exynos DRM 实际是 `card0-DPI-1/dpms`。`open()` 报 `ENOENT`，
+   `screen_is_off()` 恒返回"亮屏" → 每次按电源键都被判成"亮屏 → 锁屏 + 灭屏"。
+2. **logind 与 powerkeyd 抢电源键** —— `HandlePowerKey=lock` 让 logind 独立发 `Lock`，
+   面板刚亮 ~222 ms 就被熄灭。
+3. **100 ms 轮询竞态 + 没处理 Home 键** —— Mutter 在 ~2 ms 内先把 `dpms` 拉回 `On`。
+4. **`g9209-no-suspend.sh` 开机失败** —— 早于 `/run/user/0/bus` 运行、`set -e`、
+   还调了 GNOME 48 已移除的 `lid-close-*-action` 键。
+
+**修复（`powerkeyd` v4）**：自动遍历 `/sys/class/drm/card*-*/dpms`（优先 `status=connected`
+且 `enabled=enabled`，异常时回退 Mutter 的 `PowerSaveMode`）；`poll(&pfd,1,100)` 替代
+`usleep`；800 ms 宽限窗 + 400 ms 防抖；同时监听 `KEY_POWER` 与 `KEY_HOMEPAGE`；
+按 `screensaver lock-enabled` 分流锁屏；`logind` 的 `HandlePowerKey` 改 `ignore`
+（保留长按关机）。
+
+### 2. `CMU_FSYS1` 真因修正（内核 #15）
+
+我在 2026-12-10 的判断"UFS 蹭 PCIe 的 `sclk_phy_fsys1`"**是错的**。逐项核对
+`clk_summary` / DTB / `exynos7-clk.h` / 原厂 `vendor-clk-exynos7420.c` 后确认真实根因：
+
+| # | 根因 | 修复 |
+|---|---|---|
+| 1 | **DTS 时钟 ID 撞号**：`pcie1` 把 `CMU_TOP1` 的宏（10/11/12）传给 `&clock_fsys1`，撞成 UFS PHY 的时钟（ID 11 = `OSCCLK_PHY_CLKOUT_EMBEDDED_COMBO_PHY` = 原厂 UFS `ref_clk_1`） | `pcie1` 改用板级 `fixed-clock` 桩（与 `pcie0` 对齐，DTB 缩到 40,771 B） |
+| 2 | **门控掩码混入 UFS BTS 位**：`BIT(18)`=`aclk_bts_embedded`、`BIT(27)`=`pclk_bts_embedded` 属 UFS，WiFi1 是 `BIT(17)`/`BIT(26)` | 从 `PCIE_ACLK/PCLK_GATES` 剔除这两个 bit |
+| 3 | **MSI 排空读错寄存器**：`host_init` 在 `IRQ_EN_LEVEL` 使能 MSI，但 handler 循环读/清 `IRQ_PULSE` | 改读 `EXYNOS7420_PCIE_IRQ_LEVEL`；`remove` 补 `stop_link()` |
+
+额外把 `OSCCLK_PHY_CLKOUT_EMBEDDED_COMBO_PHY` 从 `CLK_IGNORE_UNUSED` 升为
+**`CLK_IS_CRITICAL`**，永久禁止关闭。
+
+**实测**：`unbind 157b0000.pcie` 后 UFS 24 MHz 时钟 `enable_cnt` 仍为 `1`，
+`/dev/sda20` 保持 `rw`。
+
+> **根因 3 解释了一直查不清的 WiFi B 型故障**：密集 MSI 时漏采二次中断 →
+> `brcmfmac` 的 MSGBUF 环失步 → 所有 dcmd 超时 → 扫描失败 → NM 报 `ssid-not-found`。
+> 这不是固件的问题，是我们 PCIe 驱动的问题。
+
+### 3. 指纹采集触发 WiFi `ASPM L1` 死锁
+
+对着健康态与故障态对比：
+
+```
+健康：DBI=0xa574144d  CFG=0x43e914e4  ELBI_008=0x00060000  l1_aspm=1
+故障：DBI=0xffffffff  CFG=0xffffffff  ELBI_008=0x0002003c（LINK_DOWN 置起）power_state=D0
+```
+
+**根因**：WiFi 端点默认开 `ASPM L1`（而从未掉线的 Modem 端点没开），指纹采集时的
+TrustZone 调用会让 WiFi 退出 L1，而此时 WiFi 的 `IRQ 47`（GIC SPI 205）绑在 **CPU 0**
+—— 正好和 `mc_fastcall`（硬绑 CPU 0）撞核 → PCIe 进 `LINK_DOWN`。
+
+**修复**：`g9209-wifi-pcie-tune.service`
+```bash
+# 关端点 ASPM/clkpm，锁 power/control
+echo 0 > /sys/bus/pci/devices/0000:01:00.0/link/l1_aspm
+echo 0 > /sys/bus/pci/devices/0000:01:00.0/link/clkpm
+echo on > /sys/bus/pci/devices/0000:01:00.0/power/control
+echo on > /sys/bus/pci/devices/0000:00:00.0/power/control
+# IRQ 迁到 CPU 2，与 Secure World 隔离
+echo 2 > /proc/irq/47/smp_affinity_list
+```
+
+### 4. 蓝牙恢复
+
+Debian 13 把 `gpioset` 升到 `libgpiod v2.2.1`（不再支持 v1 的 `--mode=time`/`--mode=signal`），
+且旧脚本强依赖 6.6 的 `g9209_bt_transport.ko`；而 7.4 已原生启用 `CMU_TOPC`
+（`sclk_uart = 50.652 MHz`）和 `LPASS_INTR_CPU_MASK BIT(1)`。
+
+**修复**：重写 `g9209-bluetooth.sh`，按 chip label（`gpf4`/`gpr3`）自动适配 `gpioset` v2/v1，
+按需兼容 6.6 模块。→ `hci0` 恢复 `UP RUNNING`，固件 `BCM4358A3 Samsung Zero EU` 下载完成，
+出厂 MAC `43:58:A3:00:1F:AC`。
+
+### 5. 指纹全链路打通
+
+见下方[「指纹」章节](#指纹--已完成全链路真机验证)。
+
+### 6. 摄像头工作区（前摄已验证，后摄联调中）
+
+合入内核 #14/#15：
+- **`S2MPB02` 副 PMIC 驱动** —— 20 路稳压器；`BUCK1`（DDR）绑只读 ops 防误关，
+  `B1CTRL1/2` 禁写，`regmap` 用 `REGCACHE_NONE` 直读直写
+- **`CMU_TOP0` 相机时钟** —— 新增 `CLK_MOUT_SCLK_ISP_SENSOR0..2`（26–28）与
+  `CLK_SCLK_ISP_SENSOR0..2`（29–31）
+- **`S5K4E6` 传感器驱动 + `exynos7420-cam`（CSIS1/FLITE1）采集驱动**
+- `exynos7420-zeroflte-camera.dtsi` + `rootfs/camera/*`
+
+---
+
 ## 🚧 正在适配中
 
-### 摄像头（`docs/摄像头与指纹子系统深度拆解与施工蓝图-20261209.md`）
+### 摄像头
 
-**硬件**：后摄 `IMX240` / `S5K2P2`（16MP + `AK7345` AF + `Rumba/IDG2030` OIS
-+ **`73C2` Companion ISP**）；前摄 `S5K4E6`（5MP）；副 PMIC `S2MPB02 @ 0x59`。
+- 前摄 `S5K4E6 EVT1` 已在真机验证 1304×980 和 2608×1960 RAW10。GNOME Snapshot 通过 PipeWire 接收彩色预览，协商为 1920×1080 RGBA、30 fps。
+- Exynos 7420 的前摄接收器使用 CSIS v3.4。Bayer 模式序列取自原厂 ISP 固件，`CSIS1/FLITE1` 由 CC PLL 驱动。副 PMIC `S2MPB02` 已注册 20 路稳压器。
+- 后摄已确认是 `S5K2P2 Rev. 3`，配有 `S5C73C2 EVT1`、`AK7345` 对焦和 Rumba 防抖。Rev. 3 主初始化表和九个模式表可由工具导出，后摄出图、对焦和防抖待验证。
 
-**瓶颈**：
-1. `PD_CAM0/PD_CAM1` 上电与 `CMU_CAM0/1` 剥离（`CMU_CAM1` 基址 `0x146D0000`）
-2. `CSIS v3.2` + `FIMC-BNS (FLITE)` 直接 DMA 抓 Bayer RAW
-3. 后摄被 `73C2` Companion ISP 串联，内核无 I2C 初始化表
+[前摄构建、部署与实机验收](src/README.md#sm-g9209-前摄内核与-gnome-相机)
 
-**路线**：先攻**前摄 `S5K4E6` 直连 `CSIS1/BNS_B`**（零 C2 依赖、原厂自带开源初始化表）+
-`libcamera 0.4.0` 的 `SoftISP`（Debian 13 已预装）打通全栈，再攻后摄。
+### 指纹（✅ 已完成，全链路真机验证）
 
-### 指纹（同上文档）
+**硬件**：Synaptics Validity `VFS7xxx`（本机实证为 `Viper`），`SPI4 @ 0x14D70000`
++ `GPV7 @ 0x14CA0000`，绑定 Trustonic `t-base-302A`。
 
-**硬件**：Synaptics Validity `VFS7xxx`（本机实证为 **`Viper`**），
-`SPI4 @ 0x14D70000` + `GPV7 @ 0x14CA0000`，绑定 Trustonic `t-base-302A`
-（Secure Driver + Trustlet 双二进制）。
+**打通的分层**：
 
-**瓶颈**：
-1. `SPI4` 与 `GPV7` 经 TZPC 硬锁死（REE 无法绕过）
-2. 需把 vendor 的 `gud-exynos7420` 移植到 Linux 7.4
-3. 需逆向 `libbauthtzcommon.so` 的 `fp_tci`/`fpdr_tci` 结构体并对接 `fprintd` D-Bus
+| 层 | 组件 | 说明 |
+|---|---|---|
+| 内核 TEE | `mcDrvModule.ko`（`gud-exynos7420` 移植） | `mc_fastcall` 用 `kthread_create_worker_on_cpu` 硬绑 **CPU 0** |
+| 内核 SPI | `vfs7xxx_pwr.ko` → `/dev/vfsspi` | 管理 `gpa0-7` DRDY 中断、LDO1/LDO2、SLEEP/RST、SPI4 时钟（19.04762 MHz）及 TZ `OCP_HIGH/LOW` SMC；**不碰** TZPC 保护的 `SPI4`/`pinctrl_ese` |
+| TEE 守护 | `mcDriverDaemon` + `libMcClient`/`libMcRegistry` | 原生 glibc；`.drbin`/`.tlbin` 部署到 `/usr/lib/firmware/tbase/mcRegistry/` |
+| 协议层 | `bauth_client.c` / `g9209-fp-cli` | `BAuth_Type_Check`/`Prepare`/`Enroll_*`/`Identify_*` 全套 TCI |
+| 系统层 | `fprintd` + `pam_fprintd` + `g9209-fprintd.py` | 实现标准 `net.reactivated.Fprint` D-Bus，接管 `fprintd.service` |
+| 图形层 | `g9209-fp-gui.py`（GTK4 + libadwaita） | `/usr/share/applications/g9209-fingerprint.desktop` |
 
-**关键发现（降低了复杂度）**：`libbauthtzcommon.so` 虽链接 `libion`，但 `crypt_mem_init()`
-仅在 `ro.chipname == "exynos5430"` 时执行 —— **Exynos 7420 零 `/dev/ion`、零
-`/dev/s5p-smem` 依赖**，全部通信只靠两块 `malloc(0x7D000)` + `mcMap()`。
-⇒ 无需移植 ION/SMEM 驱动，用户态通信栈复杂度骤降约 70%。
+**真机实测**：`fprintd-list root` → `Samsung Validity VFS7xxx (G9209 TrustZone)`，
+已录入 `right-thumb`；录入进度 100%；识别匹配分数 `95 / 124 / 160`，未录入手指返回 `ret=32`。
 
-**路线**：先做零风险的 `MC_FC_INFO (0xFF000002)` CPU0 冒烟测试确认 `t-base` 存活，
-再移植 `gud` + 原生 glibc 版 `fprintd` 守护进程（Debian 13 源内置 `fprintd`）。
+**两个关键坑**（详见落地报告 §五）：
+1. **识别结果字段错位**：反汇编原厂 `libbauthtzcommon.so` 的 `BAuth_Identify_Do`（`0x69b0`/`0x69c0`）
+   才确认 `out[4]` 是**匹配分数**、`out[5]` 才是**槽位索引**（`1..4`）—— 按直觉取值会误判。
+2. **缺失 `.tlbin` 会让 TEE 加解密失败**：缺 `ffffffffd0000000000000000000000a.tlbin` /
+   `...0016.tlbin` 时 `encode_metadata`/`decode_metadata` 报 `0x203700`/`0x203718`。
+
+**附带修掉的并发问题**：指纹采集会退出 WiFi 的 `ASPM L1`，而 WiFi 的 `IRQ 47` 默认绑在
+**CPU 0**，与 TrustZone `mc_fastcall` 撞核 → PCIe 进入 `LINK_DOWN` 死锁
+（`DBI=0xffffffff`, `ELBI_008=0x0002003c`）。
+修复：`g9209-wifi-pcie-tune.service` 关闭端点 `l1_aspm`/`clkpm`、`power/control=on`、
+**把 IRQ 47 迁到 CPU 2**，与 Secure World 完全隔离。
 
 ---
 
@@ -227,7 +334,7 @@ S-Boot 从 EL1 进入 Linux，不配 `CNTVOFF_EL2`，而 `CNTVOFF` 只有 EL2 �
 | B | 数百条 `msgbuf_query_dcmd: Timeout` | 固件 MSGBUF 失步 | `docs/WiFi第二次故障-B型固件挂死与自动恢复-20261117.md` |
 | C | `IRQ57: set affinity failed(-22)` | CPU 热插拔打断 PCI-MSI 亲和性 | `docs/WiFi第三次故障-CPU热插拔打断MSI-Three故障型总结-20261119.md` |
 | D | 每天几十次自断连 | NetworkManager MAC 随机化 | `docs/WiFi第四型-NM的MAC随机化导致自我断连-20261122.md` |
-| **E** | 连不上，NM 报 `ssid-not-found`；`msgbuf_query_dcmd: Timeout` 刷屏，但 `carrier` 仍是 1 | **固件 MSGBUF 失步 + 看门狗判据错误**（v3 见 carrier=1 就早退，从未执行过恢复） | `docs/WiFi第五型-固件失步叠加看门狗缺陷与共享时钟事故-20261210.md` |
+| **E** | 连不上，NM 报 `ssid-not-found`；`msgbuf_query_dcmd: Timeout` 刷屏，但 `carrier` 仍是 1 | **① 真因（内核 #15 已修）：MSI 排空循环误读 `IRQ_PULSE` 而非 `IRQ_LEVEL`，密集 MSI 时漏采二次中断 → MSGBUF 环失步；② 看门狗判据错误**（v3 见 carrier=1 就早退，`RECOVER-B` 从未执行） | `docs/WiFi第五型-固件失步叠加看门狗缺陷与共享时钟事故-20261210.md` |
 
 ### 时钟 / 电源 / 共享资源
 
@@ -378,20 +485,22 @@ g9209-headless-off    # 恢复：供电回来 + 重绑 stmfts + 点亮背光 + u
 
 4. **ARM64 HW AF/DBM 不可用** —— 7420 是 ARMv8.0，`ID_AA64MMFR1_EL1.HAFDBS=0`，
    MGLRU 只能走 `look_around()` 回退路径。
-5. **`tsp_io` / `tsp_avdd` 仍是占位轨** —— 应改成真正的 S2MPS15 LDO15 / S2MPB02 LDO17
-   regulator，让 `stmfts` 的 `power_off/power_on` 有电气意义，不再依赖用户态脚本。
-6. **`exynos7420-pcie` remove 会关掉共享时钟，把 UFS 搞崩** —— `sclk_phy_fsys1` 是
-   PCIe PHY 与 UFS PHY **共享**的时钟（同 `CMU_FSYS1`）。unbind `157b0000.pcie` 时驱动
-   把它 `clk_disable_unprepare()` 掉，UFS PHY 失去参考时钟 → `DME_LINKSTARTUP` 全失败 →
-   HBA error → 根分区只读。**在修好之前绝对不要 unbind 这个 PCIe 控制器。**
-   详见 `docs/CMU_FSYS1共享时钟-UFS蹭PCIe时钟导致的根分区只读事故-20261210.md`
-   （完整因果链 + 三个修复方案 + 复现验证方法）。
+5. **触控供电** —— 摄像头内核将 `tsp_avdd` 绑定到 S2MPB02 LDO17。触控上电复位仍由用户态脚本处理，脚本按设备树的 `st,stmfts` 标识查找控制器。
+6. ~~**`exynos7420-pcie` remove 会关掉共享时钟，把 UFS 搞崩**~~ → **已在内核 #15 修复**
+   初版判断（"UFS 蹭 PCIe 的 `sclk_phy_fsys1`"）有误。真实根因是**三处叠加**：
+   ① DTS 把属于 `CMU_TOP1` 的宏 ID（10/11/12）传给了 `&clock_fsys1`，撞号成 UFS PHY 的时钟
+   （其中 ID 11 = `OSCCLK_PHY_CLKOUT_EMBEDDED_COMBO_PHY` = 原厂 UFS `ref_clk_1`）；
+   ② 门控掩码里混入了 UFS 专属的 `BIT(18)`/`BIT(27)`（`*_bts_embedded`）；
+   ③ MSI 排空循环读的是 `IRQ_PULSE` 而非 `IRQ_LEVEL`。
+   修复：DTS 改用板级 `fixed-clock` 桩、`OSCCLK_PHY_CLKOUT_EMBEDDED_COMBO_PHY` 升为
+   `CLK_IS_CRITICAL`、剔除 UFS BTS 位、MSI 改读 `IRQ_LEVEL`、`remove` 补 `stop_link()`。
+   实测 `unbind 157b0000.pcie` 后 UFS 24 MHz 时钟 `enable_cnt` 仍为 1、`/dev/sda20` 保持 `rw`。
+   详见 `docs/CMU_FSYS1共享时钟-UFS蹭PCIe时钟导致的根分区只读事故-20261210.md` §十。
 
 ### 适配中
 
-7. **摄像头** —— 施工蓝图已完成，P1 高可行，尚未开始编码。
-8. **指纹** —— 施工蓝图已完成，P2 中高风险（TZPC 硬锁 + Trustonic 桥接逆向），尚未开始。
-9. **双卡 DSDS** —— 双卡零锁识别已通过，但 DSDS 并发驻网未做完整验证。
+7. **后摄** —— S5K2P2 Rev. 3 表已提取，待联调 73C2、CSIS0/FLITE0、对焦与防抖。
+8. **双卡 DSDS** —— 双卡零锁识别已通过，但 DSDS 并发驻网未做完整验证。
 
 ---
 
@@ -412,7 +521,13 @@ g9209-headless-off    # 恢复：供电回来 + 重绑 stmfts + 点亮背光 + u
 | `docs/基带-网络锁解除-实测报告-20261209.md` | 解锁尝试的实测结果 |
 | ★ `基带-modem/` 目录 | **基带资料包**：现状 / 硬件协议链 / vendor 改动清单 / 关键坑 / 调查路线 / 外部 Issue 与 TeamNexus 线索 |
 
-### 摄像头 / 指纹（2026-12，适配中）
+### 2026-12-11 系统修复与指纹（最新）
+
+| 文档 | 内容 |
+|---|---|
+| ★ `docs/系统修复与指纹子系统全链路落地报告-20261211.md` | **本轮总结**：熄屏唤醒 4 处缺陷、`CMU_FSYS1` 真因修正（3 处叠加）、ASPM 死锁、蓝牙、**指纹全链路**（驱动→TEE→fprintd→PAM→GTK4）、摄像头工作区 |
+
+### 摄像头 / 指纹（2026-12-09 调研与蓝图）
 
 | 文档 | 内容 |
 |---|---|
