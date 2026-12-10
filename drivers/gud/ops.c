@@ -96,18 +96,13 @@ int mc_fastcall_init(struct mc_context *context)
 	ctx = context;
 	active_cpu = 0;
 
-	fastcall_worker = kthread_create_worker(0, "mc_fastcall");
+	fastcall_worker = kthread_create_worker_on_cpu(active_cpu, 0, "mc_fastcall");
 	if (IS_ERR(fastcall_worker)) {
 		ret = PTR_ERR(fastcall_worker);
 		fastcall_worker = NULL;
 		MCDRV_DBG_ERROR(mcd, "cannot create fastcall worker (%d)", ret);
 		return ret;
 	}
-
-	/* t-base boots on logical CPU 0 (MPIDR 0x100) */
-	ret = set_cpus_allowed_ptr(fastcall_worker->task, cpumask_of(0));
-	if (ret)
-		MCDRV_DBG_WARN(mcd, "set_cpus_allowed_ptr(cpu0) returned %d", ret);
 
 #ifdef TBASE_CORE_SWITCHER
 	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN, "mobicore:online",
@@ -169,8 +164,8 @@ static void fastcall_work_func(struct kthread_work *work)
 			pr_info("MobiCore: CoreSwap ok cpu%d -> cpu%u (MPIDR 0x%x)\n",
 				raw_smp_processor_id(), active_cpu,
 				cpu_id[active_cpu]);
-			set_cpus_allowed_ptr(fastcall_worker->task,
-					     cpumask_of(active_cpu));
+			current->flags &= ~PF_NO_SETAFFINITY;
+			set_cpus_allowed_ptr(current, cpumask_of(active_cpu));
 		} else {
 			pr_warn("MobiCore: CoreSwap failed cpu%d -> cpu%u (mpidr=0x%x ret=0x%x)\n",
 				raw_smp_processor_id(), new_cpu,

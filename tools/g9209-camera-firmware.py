@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract S5K4E6 EVT1 I2C sequences from the SM-G9209 stock ISP firmware."""
+"""Extract camera register data from the SM-G9209 stock ISP firmware."""
 
 import argparse
 import hashlib
@@ -37,15 +37,21 @@ MODES = (
 )
 
 
-def extract_mode(isp, mode):
+def register_rows(isp, offset, count):
+    for row in range(count):
+        address = offset + row * 12
+        size, reg, value = struct.unpack_from("<III", isp, address)
+        if size not in (1, 2) or reg > 0xFFFF or value >= 1 << (8 * size):
+            raise ValueError(f"invalid register tuple at {address:#x}")
+        yield size, reg, value
+
+
+def extract_front_mode(isp, mode):
     width, height, hts, vts, tables = mode
     registers = {}
     sequence = bytearray(HEADER)
     for index, (offset, count) in enumerate(tables):
-        for row in range(count):
-            size, reg, value = struct.unpack_from("<III", isp, offset + row * 12)
-            if size not in (1, 2) or reg > 0xFFFF or value >= 1 << (8 * size):
-                raise ValueError(f"invalid register tuple at {offset + row * 12:#x}")
+        for size, reg, value in register_rows(isp, offset, count):
             payload = reg.to_bytes(2, "big") + value.to_bytes(size, "big")
             sequence.append(len(payload))
             sequence.extend(payload)
@@ -66,19 +72,49 @@ def extract_mode(isp, mode):
     return f"s5k4e6-evt1-{width}x{height}.bin", sequence
 
 
+def extract_rear_tables(isp):
+    """Export the main Rev. 3 register tables identified by the firmware selector."""
+    pointers = struct.unpack_from("<9I", isp, 0x276458)
+    word_counts = struct.unpack_from("<9I", isp, 0x1CAA7C)
+    tables = [("s5k2p2_global", 0x1C44EC, 0x618)]
+    tables.extend(
+        (f"s5k2p2_mode_{index}", offset, words)
+        for index, (offset, words) in enumerate(zip(pointers, word_counts))
+    )
+    lines = [
+        "/* S5K2P2 Rev. 3 table data extracted from fimc_is_fw2_2p2.bin. */",
+        "/* Table rows only. Companion and sensor bring-up have separate sequences. */",
+        "struct s5k2p2_reg { unsigned char width; unsigned short reg, value; };",
+        "",
+    ]
+    for name, offset, words in tables:
+        if not words or words % 3:
+            raise ValueError(f"invalid rear table length at {offset:#x}")
+        lines.append(f"static const struct s5k2p2_reg {name}[] = {{")
+        for width, reg, value in register_rows(isp, offset, words // 3):
+            lines.append(f"\t{{ {width}, 0x{reg:04x}, 0x{value:04x} }},")
+        lines.extend(("};", ""))
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("isp", type=Path, help="stock fimc_is_fw2_2p2.bin")
-    parser.add_argument("output", type=Path, help="destination for samsung/ firmware")
+    parser.add_argument("output", type=Path, help="destination directory")
+    parser.add_argument("--rear-tables", action="store_true",
+                        help="export Rev. 3 S5K2P2 tables as a C header")
     args = parser.parse_args()
 
     try:
         isp = args.isp.read_bytes()
         if hashlib.sha256(isp).hexdigest() != ISP_SHA256:
             raise ValueError("unexpected ISP firmware SHA-256")
-        modes = [extract_mode(isp, mode) for mode in MODES]
+        if args.rear_tables:
+            files = [("s5k2p2-rev3-tables.h", extract_rear_tables(isp).encode())]
+        else:
+            files = [extract_front_mode(isp, mode) for mode in MODES]
         args.output.mkdir(parents=True, exist_ok=True)
-        for name, sequence in modes:
+        for name, sequence in files:
             (args.output / name).write_bytes(sequence)
     except (OSError, ValueError, struct.error) as error:
         parser.exit(1, f"{error}\n")

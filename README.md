@@ -229,6 +229,13 @@ S-Boot 从 EL1 进入 Linux，不配 `CNTVOFF_EL2`，而 `CNTVOFF` 只有 EL2 �
 | D | 每天几十次自断连 | NetworkManager MAC 随机化 | `docs/WiFi第四型-NM的MAC随机化导致自我断连-20261122.md` |
 | **E** | 连不上，NM 报 `ssid-not-found`；`msgbuf_query_dcmd: Timeout` 刷屏，但 `carrier` 仍是 1 | **固件 MSGBUF 失步 + 看门狗判据错误**（v3 见 carrier=1 就早退，从未执行过恢复） | `docs/WiFi第五型-固件失步叠加看门狗缺陷与共享时钟事故-20261210.md` |
 
+### 时钟 / 电源 / 共享资源
+
+| 文档 | 内容 |
+|---|---|
+| ★ `docs/CMU_FSYS1共享时钟-UFS蹭PCIe时钟导致的根分区只读事故-20261210.md` | **UFS 隐性依赖 PCIe 的 `sclk_phy_fsys1`**：unbind PCIe 控制器 → UFS 失去参考时钟 → 根分区只读。含完整因果链（4 步）、三个修复方案、复现与验证方法、行号速查 |
+| `docs/死区不存在-CMU启用-20261024.md` | AXI 死区排查（早期） |
+
 ### 5. GPU（panfrost）—— 电源域不能断电
 
 ### 6. 电池驱动 —— `power_supply` 的 `drv_data` 陷阱
@@ -377,7 +384,8 @@ g9209-headless-off    # 恢复：供电回来 + 重绑 stmfts + 点亮背光 + u
    PCIe PHY 与 UFS PHY **共享**的时钟（同 `CMU_FSYS1`）。unbind `157b0000.pcie` 时驱动
    把它 `clk_disable_unprepare()` 掉，UFS PHY 失去参考时钟 → `DME_LINKSTARTUP` 全失败 →
    HBA error → 根分区只读。**在修好之前绝对不要 unbind 这个 PCIe 控制器。**
-   详见 `docs/WiFi第五型-固件失步叠加看门狗缺陷与共享时钟事故-20261210.md` §四。
+   详见 `docs/CMU_FSYS1共享时钟-UFS蹭PCIe时钟导致的根分区只读事故-20261210.md`
+   （完整因果链 + 三个修复方案 + 复现验证方法）。
 
 ### 适配中
 
