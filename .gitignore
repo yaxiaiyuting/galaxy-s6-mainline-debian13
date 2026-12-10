@@ -58,3 +58,12 @@ tools/hsic-diag-probe
 tools/__pycache__/
 __pycache__/
 *.pyc
+
+# ── Word/PPT/Excel 二进制文档不进仓库 ──
+# 理由：GitHub 不能预览 .docx（显示 Binary file not shown）、每次修订产生完整新 blob、
+#      无法 diff/blame/grep。仓库里以同名 .md 为准，需要 docx 时再从 .md 生成。
+# 如确需提交某个二进制件，用 git add -f 强制添加。
+*.docx
+*.doc
+*.pptx
+*.xlsx
