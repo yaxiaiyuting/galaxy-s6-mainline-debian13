@@ -123,6 +123,63 @@ sad-fetch-fields.sh all        # 一次列全部 13 个
 
 ---
 
+## 窄终端折行问题（2026-12-12 实测踩到）
+
+在手机上第一次截图时发现长字段全在折行：
+
+```
+GPU:             Mali-T760 MP8 (Panfrost / Mesa
+25.0.7)
+Display:         1440x2560 @ 60 Hz [DECON7/DSIM
+]
+Battery:         94% [AC 已接, 充电中] 3.89V 29
+.1°C 健康 88% (2264/2546 mAh)
+```
+
+算一下就明白错在哪：
+
+```
+logo 29 列 + 左内边距 1 + 右内边距 2 = 32 列
+key 宽 18
+→ 值从第 50 列开始
+→ 80 列窗口只剩 30 字符，而 GPU 那条要 37 个
+```
+
+**四步修正**（全在 `config-lite.jsonc` 里）：
+
+| 改动 | 省下 |
+|---|---|
+| logo 右内边距 `2 → 0` | 2 列 |
+| `key.width` `18 → 11` | 7 列 |
+| 长字段改用 `short` 变体 | 值从 40+ 压到 13~30 |
+| `Samsung Support` → `Samsung` | key 短 8 字符 |
+
+结果：值从第 41 列开始，最长值 30 字符（OS 那行）→ **41+30 = 71，实际最宽 69 列**。
+
+### `short` 变体怎么用
+
+```bash
+sad-fetch-fields.sh gpu short
+#   Mali-T760 MP8                        （全版：Mali-T760 MP8 (Panfrost / Mesa 25.0.7)）
+sad-fetch-fields.sh display short
+#   1440x2560 @ 60 Hz                    （全版带 [DECON7/DSIM]）
+sad-fetch-fields.sh modem short
+#   MDM9635 (LTE/VoLTE)                  （全版：Qualcomm MDM9635 (4G LTE / VoLTE / SMS)）
+sad-fetch-fields.sh battery short
+#   93% 已充满 29.5°C                     （全版：93% [AC 已接, 已充满] 4.22V 29.3°C 健康 91% (2319/2546 mAh)）
+sad-fetch-fields.sh swap short
+#   379 MiB / 11.00 GiB (3%)             （全版带 · /swapfile + /dev/zram0）
+sad-fetch-fields.sh zram short
+#   373→117 3.2:1 lz4                    （全版：373 MiB → 117 MiB（3.2:1，省 68%，lz4））
+sad-fetch-fields.sh kernel short
+#   7.4.0-rc5-dirty-camera               （全版带 "Linux " 前缀）
+```
+
+**全版（`sad-fetch`）没做窄终端优化** —— 它有 22 字段、key 宽 18，
+需要 **≥110 列**才不折行。想看全版就把终端拉宽或调小字号。
+
+---
+
 ## Swap 与 zram 为什么分成两行
 
 本机的 swap 不是一块，而是两块，优先级不同：

@@ -400,6 +400,46 @@ f_terminal() {
     get "$name"
 }
 
+# ── 简版（窄终端用）─────────────────────────────────────────────
+# 调用方式： sad-fetch-fields.sh <field> short
+# 目的：80 列的终端里，logo 占 29 + padding，key 占 8，值只剩 ~42 字符，
+#       把长字段压到能放下的长度。
+f_short() {
+    case "$1" in
+        gpu)      # "Mali-T760 MP8 (Panfrost / Mesa 25.0.7)" → "Mali-T760 MP8"
+                  f_gpu | sed -e 's/ *(Panfrost.*$//' ;;
+        display)  # "1440x2560 @ 60 Hz [DECON7/DSIM]" → "1440x2560 @ 60 Hz"
+                  f_display | sed -e 's/ *\[[^]]*\]$//' ;;
+        modem)    # "Qualcomm MDM9635 (4G LTE / VoLTE / SMS)" → "MDM9635 (LTE/VoLTE)"
+                  f_modem | sed -e 's/^Qualcomm //' -e 's/ *4G LTE \/ VoLTE \/ SMS/LTE\/VoLTE/' \
+                          -e 's/（未枚举）//' ;;
+        battery)  # "94% [AC 已接, 充电中] 3.89V 29.1°C 健康 88% (2264/2546 mAh)"
+                  #   → "94% 充电中 29.1°C"
+                  f_battery | sed -e 's/\[AC 已接, /[/' -e 's/\[//' -e 's/\]//' \
+                              -e 's/ *[0-9.]\+V */ /' -e 's/ 健康.*$//' \
+                              -e 's/  */ /g' -e 's/^ *//' -e 's/ *$//' ;;
+        swap)     # "475 MiB / 11.00 GiB (4%) · /swapfile + /dev/zram0" → "475 MiB / 11.0 GiB (4%)"
+                  f_swap | sed -e 's/ · .*$//' ;;
+        zram)     # "464 MiB → 162 MiB（2.9:1，省 65%，lz4）" → "464→162 MiB 2.9:1 lz4"
+                  f_zram | sed -e 's/ MiB → /→/' -e 's/ MiB（/ /' -e 's/:1，省 [0-9]*%，/:1 /' \
+                             -e 's/）/ /' -e 's/  */ /g' -e 's/^ *//' -e 's/ *$//' ;;
+        host)     # "Samsung Galaxy S6 (SM-G9209)" → 保持（28 字符，放得下）
+                  f_host ;;
+        kernel)   # "Linux 7.4.0-rc5-dirty-camera" → 去掉 "Linux "
+                  f_kernel | sed -e 's/^Linux //' ;;
+        uptime)   f_uptime ;;
+        os|origin|base|cpu|de|memory|terminal|shell|packages|locale|disk|localip|bootloader)
+                  "f_$1" ;;
+        *)        echo "short 不支持: $1" >&2; return 1 ;;
+    esac
+}
+
+# 第二个参数为 short 时走压缩版
+if [ "${2:-}" = "short" ]; then
+    f_short "$1"
+    exit $?
+fi
+
 case "${1:-all}" in
     os)         f_os ;;
     origin)     f_origin ;;
