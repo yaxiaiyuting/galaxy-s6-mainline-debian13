@@ -78,17 +78,23 @@ $4  38;5;203   珊瑚红（字）
 | Base | `/etc/os-release` 的 `PRETTY_NAME` + `uname -m` |
 | Host | `/proc/device-tree/model`，去掉板级代号（`zeroflte`）只留型号 |
 | Kernel | `uname -sr` |
+| Uptime | `/proc/uptime`，按 天/小时/分 分档 |
 | Bootloader | 静态 `S-Boot -> uniLoader` |
 | CPU | `/proc/cpuinfo` 的 Hardware + `nproc` + 大核 `cpuinfo_max_freq` |
-| GPU | 遍历 `/sys/class/drm/card*` 找 `panfrost`，型号从 device tree 的 compatible 取，Mesa 版本从 dpkg |
+| GPU | 遍历 `/sys/class/drm/card*` 找 `panfrost`，型号从 `14ac0000.gpu` 的 compatible 取，Mesa 版本从 dpkg |
 | Display | `/sys/class/drm/card*-*/modes`，刷新率 DSI 面板无 EDID 故兜底 60 |
 | Modem | 看 `/sys/bus/pci/devices/0001:01:00.0` 或 `/dev/wwan0qmi0` 是否存在 |
+| Battery | `max77843-fuelgauge`：capacity/status/voltage_now/temp，健康度 = charge_full/charge_full_design；交流状态从 `max77843-charger` 的 online |
 | DE | `gnome-shell --version` + `$XDG_SESSION_TYPE` |
+| Terminal | `$VTE_VERSION`（gnome-terminal 系）/ `$KONSOLE_VERSION` / `$TERM_PROGRAM` / `$TERM` 逐级退回 |
 | Shell | `$BASH_VERSION` |
-| Uptime | `/proc/uptime`，按 天/小时/分 分档 |
+| Packages | `dpkg-query -W` 计数 |
+| Locale | 会话变量 → `/etc/locale.conf` → `/etc/default/locale` → `locale`（详见下面的坑） |
 | Memory | `/proc/meminfo` 的 `MemTotal`/`MemAvailable`，带百分比 |
 | Swap | `/proc/swaps` 汇总**所有**条目（本机是 `/swapfile` 8 GiB + `/dev/zram0` 3 GiB 两块），带百分比和来源 |
-| zram | `zram0/mm_stat` 的 `orig_data_size`/`compr_data_size`，算压缩比和省下的百分比，算法从 `comp_algorithm` 读当前项 |
+| zram | `zram0/mm_stat` 的 `orig_data_size`/`compr_data_size`，算压缩比和省下的百分比 |
+| Disk | `df -B1 --output=used,size,pcent /` + `findmnt` 拿 fstype 和源设备 |
+| Local IP | `ip -4 -o addr show` 汇总所有非 `lo` 地址 |
 | Motivation | 静态 `Pure spite` |
 | Samsung Support | 静态 `/dev/null` |
 
@@ -172,6 +178,32 @@ fastfetch                    # 在真终端里才是并排
 ### 坑 4：非 TTY 环境下 fastfetch 会退化成折叠布局
 
 `ssh host fastfetch`（不分配 TTY）会看到堆叠输出。要测并排效果必须 `ssh -t` 或直接在终端里跑。
+
+### 坑 5：fastfetch 给子进程设了 `LC_ALL=C`，会把 Locale 字段吃成 C
+
+Command 模块跑脚本时会带上 `LC_ALL=C` 之类的环境。所以：
+
+```bash
+# ✗ 这样写会输出 C
+l=${LC_ALL:-${LANG:-}}
+[ -z "$l" ] && l=$(cat /etc/locale.conf ...)   # 永远走不到，因为 LC_ALL 非空
+
+# ✓ 必须先丢掉"没配置"的值，再 fallback
+case "$cand" in ""|C|POSIX|C.*|POSIX.*) continue ;; esac
+```
+
+而且 `locale` 命令在无 `LANG` 的环境里**自己也报 `C`** —— 那是默认值，不是系统设置。
+本机真实配置在 `/etc/locale.conf`（`LANG=zh_CN.UTF-8`）。
+
+实测五个场景：
+
+| 环境 | 输出 |
+|---|---|
+| `LC_ALL=C` | `zh_CN.UTF-8` ✓ |
+| `LC_ALL=C` + 清空 `LANG` | `zh_CN.UTF-8` ✓ |
+| `LANG=zh_CN.UTF-8` | `zh_CN.UTF-8` ✓ |
+| `LC_ALL=ja_JP.UTF-8 LANG=zh_CN.UTF-8` | `ja_JP.UTF-8` ✓（显式优先）|
+| 全清空 | `zh_CN.UTF-8` ✓ |
 
 ---
 

@@ -42,6 +42,7 @@
     "title",
     "separator",
 
+    // ── 系统身份 ──────────────────────────────────────────────
     { "type": "command", "key": "OS",              "text": "/usr/local/bin/sad-fetch-fields.sh os" },
     { "type": "command", "key": "Origin",          "text": "/usr/local/bin/sad-fetch-fields.sh origin" },
     { "type": "command", "key": "Base",            "text": "/usr/local/bin/sad-fetch-fields.sh base" },
@@ -49,16 +50,31 @@
     { "type": "command", "key": "Kernel",          "text": "/usr/local/bin/sad-fetch-fields.sh kernel" },
     { "type": "command", "key": "Uptime",          "text": "/usr/local/bin/sad-fetch-fields.sh uptime" },
     { "type": "command", "key": "Bootloader",      "text": "/usr/local/bin/sad-fetch-fields.sh bootloader" },
+
+    // ── 硬件 ─────────────────────────────────────────────────
     { "type": "command", "key": "CPU",             "text": "/usr/local/bin/sad-fetch-fields.sh cpu" },
     { "type": "command", "key": "GPU",             "text": "/usr/local/bin/sad-fetch-fields.sh gpu" },
     { "type": "command", "key": "Display",         "text": "/usr/local/bin/sad-fetch-fields.sh display" },
     { "type": "command", "key": "Modem",           "text": "/usr/local/bin/sad-fetch-fields.sh modem" },
+    { "type": "command", "key": "Battery",         "text": "/usr/local/bin/sad-fetch-fields.sh battery" },
+
+    // ── 会话 ─────────────────────────────────────────────────
     { "type": "command", "key": "DE",              "text": "/usr/local/bin/sad-fetch-fields.sh de" },
+    { "type": "command", "key": "Terminal",        "text": "/usr/local/bin/sad-fetch-fields.sh terminal" },
     { "type": "command", "key": "Shell",           "text": "/usr/local/bin/sad-fetch-fields.sh shell" },
+    { "type": "command", "key": "Packages",        "text": "/usr/local/bin/sad-fetch-fields.sh packages" },
+    { "type": "command", "key": "Locale",          "text": "/usr/local/bin/sad-fetch-fields.sh locale" },
+
+    // ── 资源 ─────────────────────────────────────────────────
     { "type": "command", "key": "Memory",          "text": "/usr/local/bin/sad-fetch-fields.sh memory" },
     { "type": "command", "key": "Swap",            "text": "/usr/local/bin/sad-fetch-fields.sh swap" },
     { "type": "command", "key": "zram",            "text": "/usr/local/bin/sad-fetch-fields.sh zram" },
+    { "type": "command", "key": "Disk",            "text": "/usr/local/bin/sad-fetch-fields.sh disk" },
 
+    // ── 网络 ─────────────────────────────────────────────────
+    { "type": "command", "key": "Local IP",        "text": "/usr/local/bin/sad-fetch-fields.sh localip" },
+
+    // ── 彩蛋 ─────────────────────────────────────────────────
     { "type": "custom",  "key": "Motivation",      "format": "Pure spite" },
     { "type": "custom",  "key": "Samsung Support", "format": "/dev/null" },
 

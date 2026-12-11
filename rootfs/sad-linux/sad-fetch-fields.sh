@@ -8,7 +8,8 @@
 #   · config.jsonc 里只需一行 `{ "type": "command", "shell": "… gpu" }`
 #
 # 用法： sad-fetch-fields.sh <field>
-#   os origin base host kernel uptime bootloader cpu gpu display modem de shell memory swap zram all
+#   os origin base host kernel uptime bootloader cpu gpu display modem de terminal shell
+#   packages locale memory swap zram disk localip battery all
 set -u
 
 get() { printf '%s\n' "${1:-未知}"; }
@@ -253,6 +254,152 @@ f_uptime() {
     fi
 }
 
+# Packages：dpkg 已装数（对照 CachyOS 的 "2105 (pacman)"）
+f_packages() {
+    local n
+    n=$(dpkg-query -W -f='${Package}\n' 2>/dev/null | wc -l)
+    [ "${n:-0}" = "0" ] && { get "未知"; return; }
+    get "$n (dpkg)"
+}
+
+# Disk：根分区用量（对照 CachyOS 的 "791.69 GiB / 931.01 GiB (85%) - btrfs"）
+f_disk() {
+    local used size pct fstype src
+    read -r used size pct < <(df -B1 --output=used,size,pcent / 2>/dev/null | tail -1)
+    if [ -z "${used:-}" ]; then
+        get "未知"; return
+    fi
+    pct=${pct%\%}
+    fstype=$(findmnt -no FSTYPE / 2>/dev/null)
+    src=$(findmnt -no SOURCE / 2>/dev/null)
+    get "$(human_kb $((used / 1024))) / $(human_kb $((size / 1024))) (${pct}%) - ${fstype:-?} (${src:-?})"
+}
+
+# Local IP：所有非 lo 的 v4 地址（对照 CachyOS 的 "Local IP (wlan0): 192.168.5.32/24"）
+f_localip() {
+    local out
+    out=$(ip -4 -o addr show 2>/dev/null | awk '$2 != "lo" {printf "%s%s %s", (n++ ? " · " : ""), $2, $4}')
+    if [ -z "$out" ]; then
+        # 退回 ifconfig
+        out=$(ifconfig 2>/dev/null | awk '/^[a-z]/{iface=$1} /inet /{if (iface!="lo:" ) printf "%s%s %s", (n++?" · ":""), iface, $2}' | tr -d ':')
+    fi
+    get "${out:-无}"
+}
+
+# Battery：容量 + 充电状态 + 电压 + 温度 + 健康度
+# 本机是 max77843-fuelgauge（Battery）+ max77843-charger（Mains）
+f_battery() {
+    local batt=""
+    for b in /sys/class/power_supply/*/; do
+        [ "$(cat "$b/type" 2>/dev/null)" = "Battery" ] && { batt=$b; break; }
+    done
+    if [ -z "$batt" ]; then
+        get "未检测到"; return
+    fi
+    local cap status full design volt temp mains out
+    cap=$(cat "$batt/capacity" 2>/dev/null)
+    status=$(cat "$batt/status" 2>/dev/null)
+    full=$(cat "$batt/charge_full" 2>/dev/null)
+    design=$(cat "$batt/charge_full_design" 2>/dev/null)
+    volt=$(cat "$batt/voltage_now" 2>/dev/null)
+    temp=$(cat "$batt/temp" 2>/dev/null)
+    # 交流/电池是否在供电
+    mains=""
+    for b in /sys/class/power_supply/*/; do
+        t=$(cat "$b/type" 2>/dev/null)
+        case "$t" in
+            Mains) [ "$(cat $b/online 2>/dev/null)" = "1" ] && mains="AC 已接" ;;
+            USB)   [ -z "$mains" ] && [ "$(cat $b/online 2>/dev/null)" = "1" ] && mains="USB 已接" ;;
+        esac
+    done
+
+    out="${cap:-?}%"
+    # 中文状态名
+    case "${status:-}" in
+        Charging)    status="充电中" ;;
+        Discharging) status="放电中" ;;
+        Full)        status="已充满" ;;
+        "Not charging") status="未充电" ;;
+        Unknown)     status="未知" ;;
+    esac
+    local tags=""
+    [ -n "$mains" ] && tags="$mains"
+    [ -n "${status:-}" ] && tags="${tags:+$tags, }$status"
+    [ -n "$tags" ] && out="$out [$tags]"
+
+    # 电压（µV → V）
+    [ -n "${volt:-}" ] && [ "${volt:-0}" != "0" ] && \
+        out="$out $(awk -v v="$volt" 'BEGIN{printf "%.2fV", v/1000000}')"
+    # 温度（0.1°C → °C）
+    [ -n "${temp:-}" ] && [ "${temp:-0}" != "0" ] && \
+        out="$out $(awk -v t="$temp" 'BEGIN{printf "%.1f°C", t/10}')"
+    # 健康度（charge_full / charge_full_design）
+    if [ -n "${full:-}" ] && [ -n "${design:-}" ] && [ "${design:-0}" != "0" ]; then
+        out="$out 健康 $(awk -v f="$full" -v d="$design" 'BEGIN{printf "%d%%", f*100/d}')"
+        out="$out ($(awk -v f="$full" 'BEGIN{printf "%.0f", f/1000}')/$(awk -v d="$design" 'BEGIN{printf "%.0f", d/1000}') mAh)"
+    fi
+    get "$out"
+}
+
+f_locale() {
+    # 优先顺序：会话变量 → /etc/locale.conf → /etc/default/locale → locale 命令
+    #
+    # ⚠️ 两个坑（都实测踩过）：
+    #   1. fastfetch 的 command 模块给子进程设了 LC_ALL=C 之类，
+    #      所以「LC_ALL 非空」不代表用户真的配了 locale ——
+    #      必须先把 C / POSIX 这种"没配置"的值丢掉，再去找系统配置。
+    #   2. 在 ssh -tt / 无 LANG 的环境里，`locale` 命令自己也报 C，
+    #      那是默认值不是系统设置，不能当成有效值。
+
+    local l cand
+    for cand in "${LC_ALL:-}" "${LC_MESSAGES:-}" "${LANG:-}"; do
+        case "$cand" in
+            ""|C|POSIX|C.*|POSIX.*) continue ;;   # 丢掉"没配置"的值
+        esac
+        l=$cand
+        break
+    done
+
+    if [ -z "${l:-}" ]; then
+        l=$(awk -F= '/^LANG=/{gsub(/"/, "", $2); print $2; exit}' /etc/locale.conf 2>/dev/null)
+    fi
+    if [ -z "${l:-}" ]; then
+        l=$(awk -F= '/^LANG=/{gsub(/"/, "", $2); print $2; exit}' /etc/default/locale 2>/dev/null)
+    fi
+    if [ -z "${l:-}" ]; then
+        l=$(locale 2>/dev/null | awk -F= '/^LANG=/{print $2; exit}')
+    fi
+    case "${l:-}" in
+        ""|C|POSIX|C.*|POSIX.*) l="" ;;
+    esac
+    get "${l:-未设置}"
+}
+
+# Terminal：优先用终端自己报的环境变量，退回 $TERM
+f_terminal() {
+    local name=""
+    # VTE 系（gnome-terminal / tilix / xfce4-terminal …）都会设 VTE_VERSION
+    if [ -n "${VTE_VERSION:-}" ]; then
+        name="gnome-terminal"
+        v=$(dpkg-query -W -f='${Version}' gnome-terminal 2>/dev/null)
+        [ -n "$v" ] && name="$name ${v%%-*}"
+        name="$name (VTE ${VTE_VERSION})"
+    elif [ -n "${KONSOLE_VERSION:-}" ]; then
+        name="konsole ${KONSOLE_VERSION}"
+    elif [ -n "${TERM_PROGRAM:-}" ]; then
+        name="$TERM_PROGRAM${TERM_PROGRAM_VERSION:+ $TERM_PROGRAM_VERSION}"
+    elif [ -n "${ALACRITTY_SOCKET:-}" ]; then
+        name="alacritty"
+    elif [ -n "${KITTY_WINDOW_ID:-}" ]; then
+        name="kitty"
+    elif [ -n "${WT_SESSION:-}" ]; then
+        name="Windows Terminal"
+    fi
+    # 都取不到就用 $TERM（SSH / tty 常见）
+    [ -z "$name" ] && name="${TERM:-unknown}"
+    get "$name"
+}
+
 case "${1:-all}" in
     os)         f_os ;;
     origin)     f_origin ;;
@@ -270,10 +417,16 @@ case "${1:-all}" in
     swap)       f_swap ;;
     zram)       f_zram ;;
     uptime)     f_uptime ;;
+    packages)   f_packages ;;
+    disk)       f_disk ;;
+    localip)    f_localip ;;
+    battery)    f_battery ;;
+    locale)     f_locale ;;
+    terminal)   f_terminal ;;
     all)
-        for k in os origin base host kernel uptime bootloader cpu gpu display modem de shell memory swap zram; do
+        for k in os origin base host kernel uptime bootloader cpu gpu display modem de terminal shell packages locale memory swap zram disk localip battery; do
             printf '%-11s %s\n' "$k" "$("$0" "$k")"
         done
         ;;
-    *) echo "未知字段: $1 (可用: os origin base host kernel uptime bootloader cpu gpu display modem de shell memory swap zram all)" >&2; exit 1 ;;
+    *) echo "未知字段: $1" >&2; echo "可用: os origin base host kernel uptime bootloader cpu gpu display modem de terminal shell packages locale memory swap zram disk localip battery all" >&2; exit 1 ;;
 esac
