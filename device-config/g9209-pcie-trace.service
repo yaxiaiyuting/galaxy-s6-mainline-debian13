@@ -1,0 +1,18 @@
+[Unit]
+Description=SM-G9209 Wi-Fi PCIe transition trace
+After=local-fs.target systemd-modules-load.service
+Before=NetworkManager.service
+ConditionPathExists=/sys/bus/platform/devices/157b0000.pcie
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B /usr/local/sbin/g9209-pcie-trace.py --seconds 43200
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

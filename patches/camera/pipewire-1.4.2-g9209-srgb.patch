@@ -1,0 +1,418 @@
+diff --git a/spa/plugins/libcamera/libcamera-source.cpp b/spa/plugins/libcamera/libcamera-source.cpp
+index f570499..de07eae 100644
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -65,6 +65,7 @@ struct port {
+ 	struct impl *impl;
+ 
+ 	std::optional<spa_video_info> current_format;
++	bool g9209_srgb = false;
+ 
+ 	struct spa_fraction rate = {};
+ 	StreamConfiguration streamConfig;
+@@ -207,6 +208,8 @@ static int port_get_format(struct impl *impl, struct port *port,
+ 			SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&port->current_format->info.raw.size),
+ 			SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&port->current_format->info.raw.framerate),
+ 			0);
++		if (port->g9209_srgb)
++			g9209_add_srgb(builder);
+ 		break;
+ 	case SPA_MEDIA_SUBTYPE_mjpg:
+ 	case SPA_MEDIA_SUBTYPE_jpeg:
+@@ -640,7 +643,9 @@ static int port_set_format(struct impl *impl, struct port *port,
+ 		if (!port->current_format)
+ 			return 0;
+ 
+-		spa_libcamera_stream_off(impl);
++		int stop = spa_libcamera_stream_off(impl);
++		if (port->g9209_srgb && stop < 0)
++			return stop;
+ 		spa_libcamera_clear_buffers(impl, port);
+ 		port->current_format.reset();
+ 
+@@ -663,6 +668,8 @@ static int port_set_format(struct impl *impl, struct port *port,
+ 				return -EINVAL;
+ 			}
+ 
++			if (g9209_rgb(impl, info.info.raw.format) && !g9209_compatible(info.info.raw))
++				return -EINVAL;
+ 			if (port->current_format && info.media_type == port->current_format->media_type &&
+ 			    info.media_subtype == port->current_format->media_subtype &&
+ 			    info.info.raw.format == port->current_format->info.raw.format &&
+@@ -707,6 +714,8 @@ static int port_set_format(struct impl *impl, struct port *port,
+ 		return -EINVAL;
+ 
+ 	if (!(flags & SPA_NODE_PARAM_FLAG_TEST_ONLY)) {
++		port->g9209_srgb = info.media_subtype == SPA_MEDIA_SUBTYPE_raw &&
++				   g9209_rgb(impl, info.info.raw.format);
+ 		port->current_format = info;
+ 	}
+ 
+@@ -769,7 +778,9 @@ static int impl_node_port_use_buffers(void *object,
+ 	port = GET_PORT(impl, direction, port_id);
+ 
+ 	if (port->n_buffers) {
+-		spa_libcamera_stream_off(impl);
++		res = spa_libcamera_stream_off(impl);
++		if (port->g9209_srgb && res < 0)
++			return res;
+ 		if ((res = spa_libcamera_clear_buffers(impl, port)) < 0)
+ 			return res;
+ 	}
+diff --git a/spa/plugins/libcamera/libcamera-utils.cpp b/spa/plugins/libcamera/libcamera-utils.cpp
+index 92185c4..ef2584c 100644
+--- a/spa/plugins/libcamera/libcamera-utils.cpp
++++ b/spa/plugins/libcamera/libcamera-utils.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include <linux/media.h>
+ #include <libcamera/control_ids.h>
++#include <libcamera/property_ids.h>
+ 
+ int spa_libcamera_open(struct impl *impl)
+ {
+@@ -220,6 +221,60 @@ static const struct format_info format_info[] = {
+ #undef MAKE_FMT
+ };
+ 
++/* The two SM-G9209 software pipelines deliver full-range sRGB.
++ * Never apply this contract to Bayer data or another camera's output.
++ */
++static bool g9209_model(const std::string &model)
++{
++	return model == "s5k4e6" || model == "s5k2p2";
++}
++
++static bool g9209_rgb(struct impl *impl, uint32_t format)
++{
++	switch (format) {
++	case SPA_VIDEO_FORMAT_RGB:
++	case SPA_VIDEO_FORMAT_BGR:
++	case SPA_VIDEO_FORMAT_RGBx:
++	case SPA_VIDEO_FORMAT_BGRx:
++	case SPA_VIDEO_FORMAT_RGBA:
++	case SPA_VIDEO_FORMAT_BGRA:
++		return g9209_model(impl->camera->properties().get(properties::Model).value_or(""));
++	default:
++		return false;
++	}
++}
++
++static void g9209_add_srgb(struct spa_pod_builder *b)
++{
++	spa_pod_builder_add(b,
++		SPA_FORMAT_VIDEO_colorRange, SPA_POD_Id(SPA_VIDEO_COLOR_RANGE_0_255),
++		SPA_FORMAT_VIDEO_colorMatrix, SPA_POD_Id(SPA_VIDEO_COLOR_MATRIX_RGB),
++		SPA_FORMAT_VIDEO_transferFunction, SPA_POD_Id(SPA_VIDEO_TRANSFER_SRGB),
++		SPA_FORMAT_VIDEO_colorPrimaries, SPA_POD_Id(SPA_VIDEO_COLOR_PRIMARIES_BT709),
++		0);
++}
++
++static bool g9209_compatible(const struct spa_video_info_raw &raw)
++{
++	return (!raw.color_range || raw.color_range == SPA_VIDEO_COLOR_RANGE_0_255) &&
++	       (!raw.color_matrix || raw.color_matrix == SPA_VIDEO_COLOR_MATRIX_RGB) &&
++	       (!raw.transfer_function || raw.transfer_function == SPA_VIDEO_TRANSFER_SRGB) &&
++	       (!raw.color_primaries || raw.color_primaries == SPA_VIDEO_COLOR_PRIMARIES_BT709);
++}
++
++static bool g9209_layout(const StreamConfiguration &cfg, const PixelFormat &pix,
++			 const struct spa_rectangle &size)
++{
++	return cfg.pixelFormat == pix && cfg.size.width == size.width &&
++	       cfg.size.height == size.height && cfg.colorSpace == ColorSpace::Srgb;
++}
++
++static bool g9209_complete(const FrameMetadata &meta, unsigned int frameSize)
++{
++	return meta.status == FrameMetadata::FrameSuccess && meta.timestamp &&
++	       meta.planes().size() == 1 && meta.planes()[0].bytesused == frameSize;
++}
++
+ static const struct format_info *video_format_to_info(const PixelFormat &pix) {
+ 	size_t i;
+ 
+@@ -339,6 +394,8 @@ next_fmt:
+ 	if (info->media_subtype == SPA_MEDIA_SUBTYPE_raw) {
+ 		spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_format, 0);
+ 		spa_pod_builder_id(&b, info->format);
++		if (g9209_rgb(impl, info->format))
++			g9209_add_srgb(&b);
+ 	}
+ 	if (info->pix.modifier()) {
+ 		spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_modifier, 0);
+@@ -431,6 +488,11 @@ static int spa_libcamera_set_format(struct impl *impl, struct port *port,
+ 	validation = impl->config->validate();
+ 	if (validation == CameraConfiguration::Invalid)
+ 		return -EINVAL;
++	/* A different pixel layout than the negotiated one is unsafe. A
++	 * change to orientation or the number of buffers is harmless here.
++	 */
++	if (g9209_rgb(impl, video_format) && !g9209_layout(streamConfig, info->pix, *size))
++		return -EINVAL;
+ 
+ 	if (try_only)
+ 		return 0;
+@@ -525,6 +587,12 @@ next:
+ 		goto enum_end;
+ 
+ 	ctrl_id = it->first;
++	/* This adapter serializes scalars only. Never expose a two-gain
++	 * array as a single float or let a client write AF state metadata.
++	 */
++	if (g9209_model(impl->camera->properties().get(properties::Model).value_or("")) &&
++	    (ctrl_id->isArray() || !ctrl_id->isInput()))
++		goto next;
+ 	ctrl_info = it->second;
+ 
+ 	id = control_to_prop_id(impl, ctrl_id->id());
+@@ -649,6 +717,9 @@ spa_libcamera_set_control(struct impl *impl, const struct spa_pod_prop *prop)
+ 		return -ENOENT;
+ 
+ 	ctrl_id = v->second;
++	if (g9209_model(impl->camera->properties().get(properties::Model).value_or("")) &&
++	    (!info.count(ctrl_id) || ctrl_id->isArray() || !ctrl_id->isInput()))
++		return -EINVAL;
+ 
+ 	d.type = ctrl_id->type();
+ 	d.id = ctrl_id->id();
+@@ -677,12 +748,45 @@ done:
+ }
+ 
+ 
++/* The consumer removes one ring entry per wakeup. A normal eventfd
++ * coalesces several writes into one read and strands the remaining slots.
++ * Flag failed completions in the ring, never in a downstream buffer.
++ */
++static constexpr uint32_t G9209_DROP = 1u << 31;
++
++static int camera_event_flags(const struct port *port)
++{
++	return SPA_FD_CLOEXEC | SPA_FD_NONBLOCK |
++	       (port->g9209_srgb ? SPA_FD_EVENT_SEMAPHORE : 0);
++}
++
++static void camera_complete_slot(struct port *port, uint32_t id, bool drop)
++{
++	uint32_t index;
++	spa_ringbuffer_get_write_index(&port->ring, &index);
++	port->ring_ids[index & MASK_BUFFERS] = id | (drop ? G9209_DROP : 0);
++	spa_ringbuffer_write_update(&port->ring, index + 1);
++}
++
++static int camera_next_slot(struct port *port, uint32_t *id)
++{
++	uint32_t index;
++	if (spa_ringbuffer_get_read_index(&port->ring, &index) < 1)
++		return -EAGAIN;
++	const uint32_t word = port->ring_ids[index & MASK_BUFFERS];
++	spa_ringbuffer_read_update(&port->ring, index + 1);
++	*id = word & ~G9209_DROP;
++	if (*id >= port->n_buffers)
++		return -EINVAL;
++	return word & G9209_DROP ? 0 : 1;
++}
++
+ static void libcamera_on_fd_events(struct spa_source *source)
+ {
+ 	struct impl *impl = (struct impl*) source->data;
+ 	struct spa_io_buffers *io;
+ 	struct port *port = &impl->out_ports[0];
+-	uint32_t index, buffer_id;
++	uint32_t buffer_id;
+ 	struct buffer *b;
+ 	uint64_t cnt;
+ 
+@@ -703,14 +807,18 @@ static void libcamera_on_fd_events(struct spa_source *source)
+ 		return;
+ 	}
+ 
+-	if (spa_ringbuffer_get_read_index(&port->ring, &index) < 1) {
+-		spa_log_error(impl->log, "nothing is queued");
++	int next = camera_next_slot(port, &buffer_id);
++	if (next < 0) {
++		spa_log_error(impl->log, "invalid camera completion: %d", next);
+ 		return;
+ 	}
+-	buffer_id = port->ring_ids[index & MASK_BUFFERS];
+-	spa_ringbuffer_read_update(&port->ring, index + 1);
+-
+ 	b = &port->buffers[buffer_id];
++	if (next == 0) {
++		/* Only the data loop may consume pending property changes. */
++		SPA_FLAG_SET(b->flags, BUFFER_FLAG_OUTSTANDING);
++		spa_libcamera_buffer_recycle(impl, port, buffer_id);
++		return;
++	}
+ 	spa_list_append(&port->queue, &b->link);
+ 
+ 	io = port->io;
+@@ -908,7 +1016,7 @@ void impl::requestComplete(libcamera::Request *request)
+ 	struct impl *impl = this;
+ 	struct port *port = &impl->out_ports[0];
+ 	Stream *stream = port->streamConfig.stream();
+-	uint32_t index, buffer_id;
++	uint32_t buffer_id;
+ 	struct buffer *b;
+ 
+ 	spa_log_debug(impl->log, "request complete");
+@@ -918,6 +1026,8 @@ void impl::requestComplete(libcamera::Request *request)
+ 
+ 	if ((request->status() == Request::RequestCancelled)) {
+ 		spa_log_debug(impl->log, "Request was cancelled");
++		if (port->g9209_srgb)
++			return; /* Rebuild idle slots after synchronous stop. */
+ 		request->reuse();
+ 		SPA_FLAG_SET(b->flags, BUFFER_FLAG_OUTSTANDING);
+ 		spa_libcamera_buffer_recycle(impl, port, b->id);
+@@ -929,6 +1039,17 @@ void impl::requestComplete(libcamera::Request *request)
+ 		return;
+ 	}
+ 	const FrameMetadata &fmd = buffer->metadata();
++	/* Error completions may still contain pixels from a prior request.
++	 * Recycle the slot without publishing an invalid frame or timestamp.
++	 */
++	if (port->g9209_srgb && !g9209_complete(fmd, port->streamConfig.frameSize)) {
++		spa_log_warn(impl->log, "Dropping incomplete G9209 camera buffer");
++		request->reuse();
++		camera_complete_slot(port, buffer_id, true);
++		if (spa_system_eventfd_write(impl->system, impl->source.fd, 1) < 0)
++			spa_log_error(impl->log, "Failed to wake camera data loop");
++		return;
++	}
+ 
+ 	if (impl->clock) {
+ 		double target = (double)port->info.rate.num / port->info.rate.denom;
+@@ -965,15 +1086,42 @@ void impl::requestComplete(libcamera::Request *request)
+ 	}
+ 	request->reuse();
+ 
+-	spa_ringbuffer_get_write_index(&port->ring, &index);
+-	port->ring_ids[index & MASK_BUFFERS] = buffer_id;
+-	spa_ringbuffer_write_update(&port->ring, index + 1);
++	camera_complete_slot(port, buffer_id, false);
+ 
+ 	if (spa_system_eventfd_write(impl->system, impl->source.fd, 1) < 0)
+ 		spa_log_error(impl->log, "Failed to write on event fd");
+ 
+ }
+ 
++/* Called only after Camera::stop() and removal of the event source.
++ * Unread ring entries and the ready list both belong to the old stream.
++ * Consumers may still own other buffers. Wait for them to return those.
++ */
++template<typename Recycle>
++static int g9209_reset_queue(struct port *port, Recycle recycle)
++{
++	spa_ringbuffer_init(&port->ring);
++	spa_list_init(&port->queue);
++	for (uint32_t i = 0; i < port->n_buffers; ++i) {
++		if (SPA_FLAG_IS_SET(port->buffers[i].flags, BUFFER_FLAG_OUTSTANDING))
++			continue;
++		SPA_FLAG_SET(port->buffers[i].flags, BUFFER_FLAG_OUTSTANDING);
++		int res = recycle(i);
++		if (res < 0)
++			return res;
++	}
++	return 0;
++}
++
++static int g9209_rearm(struct impl *impl, struct port *port)
++{
++	impl->pendingRequests.clear();
++	return g9209_reset_queue(port, [&](uint32_t i) {
++		impl->requestPool[i]->reuse();
++		return spa_libcamera_buffer_recycle(impl, port, i);
++	});
++}
++
+ static int spa_libcamera_stream_on(struct impl *impl)
+ {
+ 	struct port *port = &impl->out_ports[0];
+@@ -993,17 +1141,9 @@ static int spa_libcamera_stream_on(struct impl *impl)
+ 	if ((res = impl->camera->start()) < 0)
+ 		goto error;
+ 
+-	for (Request *req : impl->pendingRequests) {
+-		if ((res = impl->camera->queueRequest(req)) < 0)
+-			goto error_stop;
+-	}
+-	impl->pendingRequests.clear();
+-
+-	impl->dll.bw = 0.0;
+-
+ 	impl->source.func = libcamera_on_fd_events;
+ 	impl->source.data = impl;
+-	impl->source.fd = spa_system_eventfd_create(impl->system, SPA_FD_CLOEXEC | SPA_FD_NONBLOCK);
++	impl->source.fd = spa_system_eventfd_create(impl->system, camera_event_flags(port));
+ 	impl->source.mask = SPA_IO_IN | SPA_IO_ERR;
+ 	impl->source.rmask = 0;
+ 	if (impl->source.fd < 0) {
+@@ -1011,14 +1151,29 @@ static int spa_libcamera_stream_on(struct impl *impl)
+ 		res = impl->source.fd;
+ 		goto error_stop;
+ 	}
+-	spa_loop_add_source(impl->data_loop, &impl->source);
+-
++	/* Install the descriptor before submitting the first request. */
++	impl->dll.bw = 0.0;
++	for (Request *req : impl->pendingRequests) {
++		if ((res = impl->camera->queueRequest(req)) < 0)
++			goto error_stop;
++	}
++	impl->pendingRequests.clear();
+ 	impl->active = true;
++	if ((res = spa_loop_add_source(impl->data_loop, &impl->source)) < 0) {
++		impl->active = false;
++		goto error_stop;
++	}
+ 
+ 	return 0;
+ 
+ error_stop:
+ 	impl->camera->stop();
++	if (impl->source.fd >= 0) {
++		spa_system_close(impl->system, impl->source.fd);
++		impl->source.fd = -1;
++	}
++	if (port->g9209_srgb)
++		g9209_rearm(impl, port);
+ error:
+ 	impl->camera->requestCompleted.disconnect(impl, &impl::requestComplete);
+ 	return res == -EACCES ? -EBUSY : res;
+@@ -1043,11 +1198,18 @@ static int spa_libcamera_stream_off(struct impl *impl)
+ 	int res;
+ 
+ 	if (!impl->active) {
++		if (port->g9209_srgb)
++			return 0;
+ 		for (std::unique_ptr<Request> &req : impl->requestPool)
+ 			req->reuse();
+ 		return 0;
+ 	}
+ 
++	if (port->g9209_srgb) {
++		res = spa_loop_invoke(impl->data_loop, do_remove_source, 0, NULL, 0, true, impl);
++		if (res < 0)
++			return res;
++	}
+ 	impl->active = false;
+ 	spa_log_info(impl->log, "stopping camera %s", impl->device_id.c_str());
+ 	impl->pendingRequests.clear();
+@@ -1059,12 +1221,15 @@ static int spa_libcamera_stream_off(struct impl *impl)
+ 
+ 	impl->camera->requestCompleted.disconnect(impl, &impl::requestComplete);
+ 
+-	spa_loop_invoke(impl->data_loop, do_remove_source, 0, NULL, 0, true, impl);
++	if (!port->g9209_srgb)
++		spa_loop_invoke(impl->data_loop, do_remove_source, 0, NULL, 0, true, impl);
+ 	if (impl->source.fd >= 0)  {
+ 		spa_system_close(impl->system, impl->source.fd);
+ 		impl->source.fd = -1;
+ 	}
+ 
++	if (port->g9209_srgb)
++		return res < 0 ? res : g9209_rearm(impl, port);
+ 	spa_list_init(&port->queue);
+ 
+ 	return 0;

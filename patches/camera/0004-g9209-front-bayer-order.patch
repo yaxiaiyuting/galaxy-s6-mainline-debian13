@@ -1,0 +1,131 @@
+diff --git a/drivers/media/i2c/s5k4e6.c b/drivers/media/i2c/s5k4e6.c
+index bdc8c41..7a58778 100644
+--- a/drivers/media/i2c/s5k4e6.c
++++ b/drivers/media/i2c/s5k4e6.c
+@@ -32,7 +32,7 @@
+ #define S5K4E6_REG_BURST		CCI_REG16(0x6004)
+ #define S5K4E6_REG_RESET	CCI_REG16(0x6010)
+ 
+-#define S5K4E6_MBUS_CODE		MEDIA_BUS_FMT_SRGGB10_1X10
++#define S5K4E6_MBUS_CODE		MEDIA_BUS_FMT_SGRBG10_1X10
+ #define S5K4E6_PIXEL_RATE	180000000
+ #define S5K4E6_XCLK		24000000
+ #define S5K4E6_EXPOSURE_MARGIN	8
+diff --git a/drivers/media/platform/samsung/exynos7420-cam.c b/drivers/media/platform/samsung/exynos7420-cam.c
+index bd39c59..b1a67de 100644
+--- a/drivers/media/platform/samsung/exynos7420-cam.c
++++ b/drivers/media/platform/samsung/exynos7420-cam.c
+@@ -31,6 +31,10 @@
+ 
+ #define CAM_NAME		"exynos7420-cam"
+ #define CAM_RAW10		0x2b
++/* Measured on the Bayer output of the SM-G9209 readout modes. */
++#define CAM_MBUS_CODE		MEDIA_BUS_FMT_SGRBG10_1X10
++#define CAM_PIX_FMT		V4L2_PIX_FMT_SGRBG10
++
+ #define CAM_DMA_SLOTS		2
+ 
+ #define CAM0_STATUS		0x4044
+@@ -182,24 +186,12 @@ struct exynos7420_cam {
+ 	bool started;
+ };
+ 
+-/* Sensor colour-filter order from SM-G9209 Camera3 static metadata. */
+-static u32 cam_mbus_code(const struct exynos7420_cam *cam)
+-{
+-	return cam->rear ? MEDIA_BUS_FMT_SGRBG10_1X10 : MEDIA_BUS_FMT_SRGGB10_1X10;
+-}
+-
+-static u32 cam_fourcc(const struct exynos7420_cam *cam)
+-{
+-	return cam->rear ? V4L2_PIX_FMT_SGRBG10 : V4L2_PIX_FMT_SRGGB10;
+-}
+-
+-static void cam_fill_format(const struct exynos7420_cam *cam, struct v4l2_pix_format *format,
+-			    u32 width, u32 height)
++static void cam_fill_format(struct v4l2_pix_format *format, u32 width, u32 height)
+ {
+ 	*format = (struct v4l2_pix_format) {
+ 		.width = width,
+ 		.height = height,
+-		.pixelformat = cam_fourcc(cam),
++		.pixelformat = CAM_PIX_FMT,
+ 		.field = V4L2_FIELD_NONE,
+ 		.bytesperline = ALIGN(width * 2, 16),
+ 		.sizeimage = ALIGN(width * 2, 16) * height,
+@@ -553,7 +545,7 @@ static int cam_prepare_rear(struct exynos7420_cam *cam)
+ 	ret = v4l2_subdev_call_state_active(cam->sensor, pad, get_fmt, &fmt);
+ 	if (!ret && (fmt.format.width != cam->format.width ||
+ 		     fmt.format.height != cam->format.height ||
+-		     fmt.format.code != cam_mbus_code(cam)))
++		     fmt.format.code != CAM_MBUS_CODE))
+ 		ret = -EPIPE;
+ 	if (!ret)
+ 		ret = cam_phy_enable(cam);
+@@ -837,7 +829,7 @@ static int cam_start_streaming(struct vb2_queue *queue, unsigned int count)
+ 	if (ret)
+ 		goto return_buffers;
+ 	if (sensor_fmt.format.width != fmt->width || sensor_fmt.format.height != fmt->height ||
+-	    sensor_fmt.format.code != cam_mbus_code(cam)) {
++	    sensor_fmt.format.code != CAM_MBUS_CODE) {
+ 		ret = -EPIPE;
+ 		goto return_buffers;
+ 	}
+@@ -1008,11 +1000,9 @@ static int cam_querycap(struct file *file, void *fh, struct v4l2_capability *cap
+ 
+ static int cam_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *fmt)
+ {
+-	struct exynos7420_cam *cam = video_drvdata(file);
+-
+-	if (fmt->index || (fmt->mbus_code && fmt->mbus_code != cam_mbus_code(cam)))
++	if (fmt->index || (fmt->mbus_code && fmt->mbus_code != CAM_MBUS_CODE))
+ 		return -EINVAL;
+-	fmt->pixelformat = cam_fourcc(cam);
++	fmt->pixelformat = CAM_PIX_FMT;
+ 	return 0;
+ }
+ 
+@@ -1021,14 +1011,14 @@ static int cam_enum_framesizes(struct file *file, void *fh, struct v4l2_frmsizee
+ 	struct exynos7420_cam *cam = video_drvdata(file);
+ 	struct v4l2_subdev_frame_size_enum size = {
+ 		.index = fse->index,
+-		.code = cam_mbus_code(cam),
++		.code = CAM_MBUS_CODE,
+ 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+ 	};
+ 	int ret;
+ 
+ 	if (!cam->sensor)
+ 		return -ENOLINK;
+-	if (fse->pixel_format != cam_fourcc(cam))
++	if (fse->pixel_format != CAM_PIX_FMT)
+ 		return -EINVAL;
+ 	ret = v4l2_subdev_call_state_active(cam->sensor, pad, enum_frame_size, &size);
+ 	if (ret)
+@@ -1052,7 +1042,7 @@ static int cam_try_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
+ {
+ 	struct exynos7420_cam *cam = video_drvdata(file);
+ 	struct v4l2_subdev_frame_size_enum size = {
+-		.code = cam_mbus_code(cam),
++		.code = CAM_MBUS_CODE,
+ 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+ 	};
+ 	struct v4l2_pix_format *pix = &fmt->fmt.pix;
+@@ -1080,7 +1070,7 @@ static int cam_try_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
+ 	if (!size.index)
+ 		return ret;
+ 
+-	cam_fill_format(cam, pix, width, height);
++	cam_fill_format(pix, width, height);
+ 	return 0;
+ }
+ 
+@@ -1456,7 +1446,7 @@ static int cam_probe(struct platform_device *pdev)
+ 	spin_lock_init(&cam->dma_lock);
+ 	mutex_init(&cam->lock);
+ 	INIT_LIST_HEAD(&cam->pending);
+-	cam_fill_format(cam, &cam->format, cam->rear ? 2664 : 1304,
++	cam_fill_format(&cam->format, cam->rear ? 2664 : 1304,
+ 			cam->rear ? 1500 : 980);
+ 
+ 	media_device_init(&cam->media);

@@ -1,0 +1,334 @@
+diff --git a/arch/arm64/boot/dts/exynos/exynos7420-zeroflte-camera.dtsi b/arch/arm64/boot/dts/exynos/exynos7420-zeroflte-camera.dtsi
+--- a/arch/arm64/boot/dts/exynos/exynos7420-zeroflte-camera.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos7420-zeroflte-camera.dtsi
+@@ -104,14 +104,21 @@
+ 		samsung,pmu-syscon = <&pmu_system_controller>;
+ 		clocks = <&clock_top0 CLK_ACLK_CAM0_CSIS1>,
+ 			 <&clock_top0 CLK_ACLK_CAM0_BNSB>;
+-		/* Boot firmware selects ISP PLL. CC PLL drives the direct DMA path. */
++		/* Use CC PLL for the two camera paths and retain the front divider. */
+ 		assigned-clocks = <&clock_top0 CLK_MOUT_ACLK_CAM0_CSIS1>,
+ 				  <&clock_top0 CLK_MOUT_ACLK_CAM0_BNSB>,
+ 				  <&clock_top0 CLK_ACLK_CAM0_CSIS1>,
+-				  <&clock_top0 CLK_ACLK_CAM0_BNSB>;
++				  <&clock_top0 CLK_ACLK_CAM0_BNSB>,
++				  <&clock_top0 CLK_MOUT_ACLK_CAM0_CSIS0>,
++				  <&clock_top0 CLK_MOUT_ACLK_CAM0_BNSA>,
++				  <&clock_top0 CLK_ACLK_CAM0_CSIS0>,
++				  <&clock_top0 CLK_ACLK_CAM0_BNSA>;
+ 		assigned-clock-parents = <&clock_top0 CLK_MOUT_TOP0_CC_PLL_HALF>,
++					 <&clock_top0 CLK_MOUT_TOP0_CC_PLL_HALF>,
++					 <0>, <0>,
++					 <&clock_top0 CLK_MOUT_TOP0_CC_PLL_HALF>,
+ 					 <&clock_top0 CLK_MOUT_TOP0_CC_PLL_HALF>;
+-		assigned-clock-rates = <0 0 177333334 532000000>;
++		assigned-clock-rates = <0 0 177333334 532000000 0 0 532000000 532000000>;
+ 
+ 		port {
+ 			csis1_in: endpoint {
+diff --git a/drivers/clk/samsung/clk-exynos7.c b/drivers/clk/samsung/clk-exynos7.c
+--- a/drivers/clk/samsung/clk-exynos7.c
++++ b/drivers/clk/samsung/clk-exynos7.c
+@@ -365,6 +365,10 @@
+ 		mout_top0_cam0_p, MUX_SEL_TOP05, 12, 3),
+ 	MUX(CLK_MOUT_ACLK_CAM0_BNSB, "mout_aclk_cam0_bnsb",
+ 		mout_top0_cam0_p, MUX_SEL_TOP05, 20, 3),
++	MUX(CLK_MOUT_ACLK_CAM0_CSIS0, "mout_aclk_cam0_csis0",
++		mout_top0_cam0_p, MUX_SEL_TOP05, 28, 3),
++	MUX(CLK_MOUT_ACLK_CAM0_BNSA, "mout_aclk_cam0_bnsa",
++		mout_top0_cam0_p, MUX_SEL_TOP05, 24, 3),
+ };
+ 
+ static const struct samsung_div_clock top0_div_clks[] __initconst = {
+@@ -403,6 +407,8 @@
+ 		DIV_TOP0_CAM11, 0, 8),
+ 	DIV(0, "dout_aclk_cam0_csis1", "mout_aclk_cam0_csis1", DIV_TOP05, 12, 4),
+ 	DIV(0, "dout_aclk_cam0_bnsb", "mout_aclk_cam0_bnsb", DIV_TOP05, 20, 4),
++	DIV(0, "dout_aclk_cam0_csis0", "mout_aclk_cam0_csis0", DIV_TOP05, 28, 4),
++	DIV(0, "dout_aclk_cam0_bnsa", "mout_aclk_cam0_bnsa", DIV_TOP05, 24, 4),
+ };
+ 
+ static const struct samsung_gate_clock top0_gate_clks[] __initconst = {
+@@ -462,6 +468,10 @@
+ 		ENABLE_ACLK_TOP05, 12, CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED, 0),
+ 	GATE(CLK_ACLK_CAM0_BNSB, "aclk_cam0_bnsb", "dout_aclk_cam0_bnsb",
+ 		ENABLE_ACLK_TOP05, 20, CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED, 0),
++	GATE(CLK_ACLK_CAM0_CSIS0, "aclk_cam0_csis0", "dout_aclk_cam0_csis0",
++		ENABLE_ACLK_TOP05, 28, CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED, 0),
++	GATE(CLK_ACLK_CAM0_BNSA, "aclk_cam0_bnsa", "dout_aclk_cam0_bnsa",
++		ENABLE_ACLK_TOP05, 24, CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED, 0),
+ };
+ 
+ static const struct samsung_fixed_factor_clock top0_fixed_factor_clks[] __initconst = {
+diff --git a/drivers/media/platform/samsung/exynos7420-cam.c b/drivers/media/platform/samsung/exynos7420-cam.c
+--- a/drivers/media/platform/samsung/exynos7420-cam.c
++++ b/drivers/media/platform/samsung/exynos7420-cam.c
+@@ -14,11 +14,14 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
++#include <linux/of_clk.h>
+ #include <linux/of_irq.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/sizes.h>
+ 
++#include <dt-bindings/clock/exynos7-clk.h>
++
+ #include <media/media-device.h>
+ #include <media/v4l2-async.h>
+ #include <media/v4l2-device.h>
+@@ -40,11 +43,9 @@
+ #define CAM_M0S2_ENABLE		BIT(0)
+ #define CAM_M0S2_RESETN		BIT(8)
+ 
+-/* TOP0: boot selects CAM_PLL (parent 6) for CSIS0 and BNS A. */
+-#define TOP0_CAM_CON		0x0120
+-#define TOP0_CAM_PLL_ON		(BIT(31) | BIT(29))
+-#define TOP0_MUX00		0x0200
+-#define TOP0_CAM_PLL_SEL	BIT(20)
++/* TOP0: the board's assigned clocks select the same 532 MHz CC PLL as front. */
++#define TOP0_CC_PLL_PARENT	2
++#define REAR_ACLK_HZ		532000000UL
+ #define TOP0_MUX05		0x0214
+ #define TOP0_DIV05		0x0614
+ #define TOP0_DIV_STAT05		0x0714
+@@ -350,8 +351,6 @@
+ /* Boot clocks are shared with other users. Never switch a live mux here. */
+ static int cam_rear_clocks(struct exynos7420_cam *cam, bool require_flite)
+ {
+-	u32 pll = readl(cam->top0 + TOP0_CAM_CON);
+-	u32 select = readl(cam->top0 + TOP0_MUX00);
+ 	u32 parent = readl(cam->top0 + TOP0_MUX05);
+ 	u32 div = readl(cam->top0 + TOP0_DIV05);
+ 	u32 busy = readl(cam->top0 + TOP0_DIV_STAT05);
+@@ -360,17 +359,22 @@
+ 	u32 mux, lanes, aclk, pclk, apb, sclk;
+ 
+ 	if (rear_check)
+-		dev_info(cam->dev, "CAM_PLL=%#x TOP00=%#x TOP05=%#x div=%#x busy=%#x gate=%#x/%#x\n",
+-			 pll, select, parent, div, busy, top, trex);
++		dev_info(cam->dev, "TOP05=%#x div=%#x busy=%#x gate=%#x/%#x\n",
++			 parent, div, busy, top, trex);
+ 	/* Do not touch a downstream block behind a stopped or switching parent. */
+ 	if (!(trex & BIT(20)) || !(top & BIT(28)) || (busy & BIT(28)) ||
+-	    FIELD_GET(GENMASK(30, 28), parent) != 6 ||
+-	    (pll & TOP0_CAM_PLL_ON) != TOP0_CAM_PLL_ON || !(select & TOP0_CAM_PLL_SEL))
++	    FIELD_GET(GENMASK(30, 28), parent) != TOP0_CC_PLL_PARENT ||
++	    FIELD_GET(GENMASK(31, 28), div))
+ 		return -EHOSTDOWN;
+ 	if (require_flite && (!(top & BIT(24)) || (busy & BIT(24)) ||
+-			      FIELD_GET(GENMASK(26, 24), parent) != 6))
++			      FIELD_GET(GENMASK(26, 24), parent) != TOP0_CC_PLL_PARENT ||
++			      FIELD_GET(GENMASK(27, 24), div)))
+ 		return -EHOSTDOWN;
++	if (rear_check == 1)
++		return 0;
+ 
++	if (rear_check)
++		dev_info(cam->dev, "checking powered CAM0 clock gates\n");
+ 	mux = readl(cam->cam0 + CAM0_MUX00);
+ 	lanes = readl(cam->cam0 + CAM0_MUX02);
+ 	aclk = readl(cam->cam0 + CAM0_ACLK00);
+@@ -391,7 +395,7 @@
+ 	return 0;
+ }
+ 
+-static int cam_phy_enable(struct exynos7420_cam *cam)
++static int cam_check_phy_state(struct exynos7420_cam *cam)
+ {
+ 	u32 val;
+ 	int ret;
+@@ -416,8 +420,20 @@
+ 		if (!(val & CAM_M4S4_ENABLE) ||
+ 		    !(readl(cam->phy_reset) & CAM_M4S4_RESETN))
+ 			return -EHOSTDOWN;
+-		return cam_rear_clocks(cam, rear_dma || rear_check == 4);
+ 	}
++	return 0;
++}
++
++static int cam_phy_enable(struct exynos7420_cam *cam)
++{
++	u32 val;
++	int ret;
++
++	ret = cam_check_phy_state(cam);
++	if (ret)
++		return ret;
++	if (cam->rear)
++		return cam_rear_clocks(cam, rear_dma || rear_check == 4);
+ 
+ 	ret = regmap_read(cam->pmu, CAM_M0S2_CTRL, &cam->phy_isolation);
+ 	if (ret)
+@@ -448,6 +464,34 @@
+ 			   cam->phy_isolation & CAM_M0S2_ENABLE);
+ }
+ 
++static int cam_receiver_enable(struct exynos7420_cam *cam)
++{
++	int ret;
++
++	ret = cam->rear ? cam_check_phy_state(cam) : cam_phy_enable(cam);
++	if (ret)
++		return ret;
++	if (cam->rear) {
++		unsigned long csis = clk_get_rate(cam->clks[0].clk);
++		unsigned long bnsa = clk_get_rate(cam->clks[1].clk);
++
++		dev_info(cam->dev, "rear clocks CSIS0=%lu BNSA=%lu Hz\n", csis, bnsa);
++		if (csis != REAR_ACLK_HZ || bnsa != REAR_ACLK_HZ)
++			return -EHOSTDOWN;
++	}
++	ret = clk_bulk_prepare_enable(cam->num_clks, cam->clks);
++	if (ret) {
++		cam_phy_restore(cam);
++		return ret;
++	}
++	if (cam->rear) {
++		ret = cam_rear_clocks(cam, rear_dma || rear_check == 1 || rear_check == 4);
++		if (ret)
++			clk_bulk_disable_unprepare(cam->num_clks, cam->clks);
++	}
++	return ret;
++}
++
+ static int cam_csi_start(struct exynos7420_cam *cam)
+ {
+ 	u32 val, dphy;
+@@ -651,18 +695,20 @@
+ 	if (atomic_cmpxchg(&cam0_in_use, 0, 1))
+ 		return -EBUSY;
+ 	dev_info(cam->dev, "rear check %u, verifying domains and shared PHY\n", rear_check);
+-	ret = cam_phy_enable(cam);
+-	if (ret || rear_check == 1)
++	ret = cam_receiver_enable(cam);
++	if (ret)
+ 		goto out;
++	if (rear_check == 1)
++		goto clock_off;
+ 	if (rear_check == 4) {
+ 		ret = cam_rear_dma_mapping(cam->dev);
+ 		if (ret)
+-			goto out;
++			goto clock_off;
+ 		dev_info(cam->dev, "reading idle FLITE0 capture and SYSMMU control\n");
+ 		capture = readl(cam->flite + FLITE_CAPTURE);
+ 		dev_info(cam->dev, "FLITE0 capture=%#x\n", capture);
+ 		ret = capture & FLITE_CAPTURE_ENABLE ? -EBUSY : cam_rear_mmu_idle(cam);
+-		goto out;
++		goto clock_off;
+ 	}
+ 	version = readl(cam->csis + CSIS_VERSION);
+ 	dev_info(cam->dev, "CSIS0 version=%#x\n", version);
+@@ -670,6 +716,8 @@
+ 		ret = -ENODEV;
+ 	else if (rear_check == 3)
+ 		ret = cam_check_packets(cam);
++clock_off:
++	clk_bulk_disable_unprepare(cam->num_clks, cam->clks);
+ out:
+ 	atomic_set(&cam0_in_use, 0);
+ 	dev_info(cam->dev, "rear check %u returned %d\n", rear_check, ret);
+@@ -814,12 +862,9 @@
+ 		dev_info(cam->dev, "rear DMA %ux%u checking PHY, clocks and idle state\n",
+ 			 fmt->width, fmt->height);
+ 	}
+-	ret = cam_phy_enable(cam);
++	ret = cam_receiver_enable(cam);
+ 	if (ret)
+ 		goto free_discard;
+-	ret = clk_bulk_prepare_enable(cam->num_clks, cam->clks);
+-	if (ret)
+-		goto restore_phy;
+ 	if (cam->rear && ((readl(cam->csis + CSIS_CTRL) & (CSIS_ENABLE | CSIS_RESET)) ||
+ 			  (readl(cam->flite + FLITE_CAPTURE) & FLITE_CAPTURE_ENABLE))) {
+ 		ret = -EBUSY;
+@@ -912,7 +957,6 @@
+ 		v4l2_subdev_call(cam->sensor, video, post_streamoff);
+ disable_clocks:
+ 	clk_bulk_disable_unprepare(cam->num_clks, cam->clks);
+-restore_phy:
+ 	cam_phy_restore(cam);
+ free_discard:
+ 	dma_free_coherent(cam->dev, fmt->sizeimage, cam->discard, cam->discard_addr);
+@@ -1233,6 +1277,53 @@
+  * The rear module instantiates a child of the adapter and passes its bus ID.
+  * Map only the shared SYSMMU and reset register through the front resources.
+  */
++static void cam_clk_put(void *data)
++{
++	clk_put(data);
++}
++
++static int cam_rear_get_clocks(struct exynos7420_cam *cam, struct device_node *front)
++{
++	static const unsigned int ids[] = { CLK_ACLK_CAM0_CSIS0, CLK_ACLK_CAM0_BNSA };
++	struct of_phandle_args args;
++	struct resource res;
++	unsigned int i;
++	int ret;
++
++	ret = of_parse_phandle_with_args(front, "clocks", "#clock-cells", 0, &args);
++	if (ret)
++		return ret;
++	ret = of_address_to_resource(args.np, 0, &res);
++	if (ret || res.start != 0x105d0000 || args.args_count != 1 ||
++	    args.args[0] != CLK_ACLK_CAM0_CSIS1) {
++		ret = -ENODEV;
++		goto out;
++	}
++	cam->clks = devm_kcalloc(cam->dev, ARRAY_SIZE(ids), sizeof(*cam->clks), GFP_KERNEL);
++	if (!cam->clks) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	for (i = 0; i < ARRAY_SIZE(ids); ++i) {
++		struct clk *clk;
++
++		args.args[0] = ids[i];
++		clk = of_clk_get_from_provider(&args);
++		if (IS_ERR(clk)) {
++			ret = PTR_ERR(clk);
++			goto out;
++		}
++		ret = devm_add_action_or_reset(cam->dev, cam_clk_put, clk);
++		if (ret)
++			goto out;
++		cam->clks[i].clk = clk;
++	}
++	cam->num_clks = ARRAY_SIZE(ids);
++out:
++	of_node_put(args.np);
++	return ret;
++}
++
+ static int cam_rear_resources(struct exynos7420_cam *cam)
+ {
+ 	struct device_node *front;
+@@ -1242,6 +1333,9 @@
+ 	front = of_find_compatible_node(NULL, NULL, "samsung,exynos7420-front-camera");
+ 	if (!front)
+ 		return -ENODEV;
++	ret = cam_rear_get_clocks(cam, front);
++	if (ret)
++		goto out;
+ 	cam->pmu = syscon_regmap_lookup_by_phandle(front, "samsung,pmu-syscon");
+ 	ret = of_address_to_resource(front, 2, &resource);
+ 	if (ret)
+diff --git a/include/dt-bindings/clock/exynos7-clk.h b/include/dt-bindings/clock/exynos7-clk.h
+--- a/include/dt-bindings/clock/exynos7-clk.h
++++ b/include/dt-bindings/clock/exynos7-clk.h
+@@ -68,7 +68,11 @@
+ #define CLK_MOUT_ACLK_CAM0_BNSB		34
+ #define CLK_ACLK_CAM0_CSIS1		35
+ #define CLK_ACLK_CAM0_BNSB		36
+-#define TOP0_NR_CLK			37
++#define CLK_MOUT_ACLK_CAM0_CSIS0		37
++#define CLK_MOUT_ACLK_CAM0_BNSA		38
++#define CLK_ACLK_CAM0_CSIS0		39
++#define CLK_ACLK_CAM0_BNSA		40
++#define TOP0_NR_CLK			41
+ 
+ /* TOP1 */
+ #define DOUT_ACLK_FSYS1_200		1

@@ -1,0 +1,1175 @@
+diff --git a/drivers/media/i2c/s5k4e6.c b/drivers/media/i2c/s5k4e6.c
+index 6129a9a..bdc8c41 100644
+--- a/drivers/media/i2c/s5k4e6.c
++++ b/drivers/media/i2c/s5k4e6.c
+@@ -8,6 +8,7 @@
+ #include <linux/i2c.h>
+ #include <linux/iopoll.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/sizes.h>
+@@ -31,7 +32,7 @@
+ #define S5K4E6_REG_BURST		CCI_REG16(0x6004)
+ #define S5K4E6_REG_RESET	CCI_REG16(0x6010)
+ 
+-#define S5K4E6_MBUS_CODE		MEDIA_BUS_FMT_SBGGR10_1X10
++#define S5K4E6_MBUS_CODE		MEDIA_BUS_FMT_SRGGB10_1X10
+ #define S5K4E6_PIXEL_RATE	180000000
+ #define S5K4E6_XCLK		24000000
+ #define S5K4E6_EXPOSURE_MARGIN	8
+@@ -299,6 +300,7 @@ static int s5k4e6_set_fmt(struct v4l2_subdev *sd,
+ 	struct s5k4e6 *sensor = to_s5k4e6(sd);
+ 	const struct s5k4e6_mode *mode;
+ 	u32 hblank, vblank;
++	int ret;
+ 
+ 	if (fmt->pad)
+ 		return -EINVAL;
+@@ -322,10 +324,23 @@ static int s5k4e6_set_fmt(struct v4l2_subdev *sd,
+ 		sensor->mode = mode;
+ 		hblank = mode->hts - mode->width;
+ 		vblank = mode->vts - mode->height;
+-		__v4l2_ctrl_modify_range(sensor->hblank, hblank, hblank, 1, hblank);
+-		__v4l2_ctrl_modify_range(sensor->vblank, vblank, U16_MAX - mode->height,
+-					 1, vblank);
+-		__v4l2_ctrl_s_ctrl(sensor->vblank, vblank);
++		ret = __v4l2_ctrl_modify_range(sensor->hblank, hblank, hblank, 1, hblank);
++		if (ret)
++			return ret;
++		ret = __v4l2_ctrl_modify_range(sensor->vblank, vblank,
++					       U16_MAX - mode->height, 1, vblank);
++		if (ret)
++			return ret;
++		ret = __v4l2_ctrl_s_ctrl(sensor->vblank, vblank);
++		if (ret)
++			return ret;
++
++		/* An unchanged VBLANK skips s_ctrl even when image height
++		 * changed. Publish the new shutter range before STREAMON.
++		 */
++		return __v4l2_ctrl_modify_range(sensor->exposure, 4,
++						mode->vts - S5K4E6_EXPOSURE_MARGIN,
++						1, S5K4E6_EXPOSURE_DEFAULT);
+ 	}
+ 
+ 	return 0;
+@@ -399,6 +414,11 @@ static int s5k4e6_controls_init(struct s5k4e6 *sensor)
+ 	if (ret)
+ 		return ret;
+ 
++	/* The original SM-G9209 HAL specifies clockwise 270 degrees. */
++	if (props.rotation == V4L2_FWNODE_PROPERTY_UNSET &&
++	    of_machine_is_compatible("samsung,zeroflte"))
++		props.rotation = 90;
++
+ 	ret = v4l2_ctrl_handler_init(ctrls, 8);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/media/platform/samsung/exynos7420-cam.c b/drivers/media/platform/samsung/exynos7420-cam.c
+index e372fe7..9c49621 100644
+--- a/drivers/media/platform/samsung/exynos7420-cam.c
++++ b/drivers/media/platform/samsung/exynos7420-cam.c
+@@ -1,16 +1,20 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Exynos 7420 CSIS1/FLITE1 RAW10 capture for the Galaxy S6 front camera. */
++/* Exynos 7420 dual CSIS/FLITE RAW10 capture for the Galaxy S6. */
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
++#include <linux/i2c.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/irqdomain.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/sizes.h>
+@@ -23,17 +27,41 @@
+ #include <media/videobuf2-dma-contig.h>
+ 
+ #define CAM_NAME		"exynos7420-cam"
+-#define CAM_MBUS_CODE		MEDIA_BUS_FMT_SBGGR10_1X10
+ #define CAM_RAW10		0x2b
+ #define CAM_DMA_SLOTS		2
+ 
+ #define CAM0_STATUS		0x4044
+ #define CAM1_STATUS		0x4064
+ #define CAM_PD_ON		GENMASK(3, 0)
++#define CAM_M4S4_CTRL		0x070c
++#define CAM_M4S4_ENABLE		BIT(0)
++#define CAM_M4S4_RESETN		BIT(0)
+ #define CAM_M0S2_CTRL		0x0714
+ #define CAM_M0S2_ENABLE		BIT(0)
+ #define CAM_M0S2_RESETN		BIT(8)
+ 
++/* TOP0: boot selects CAM_PLL (parent 6) for CSIS0 and BNS A. */
++#define TOP0_CAM_CON		0x0120
++#define TOP0_CAM_PLL_ON		(BIT(31) | BIT(29))
++#define TOP0_MUX00		0x0200
++#define TOP0_CAM_PLL_SEL	BIT(20)
++#define TOP0_MUX05		0x0214
++#define TOP0_DIV05		0x0614
++#define TOP0_DIV_STAT05		0x0714
++#define TOP0_GATE05		0x0814
++#define TOP0_GATE06		0x0818
++#define CAM0_MUX00		0x0200
++#define CAM0_MUX02		0x0208
++#define CAM0_ACLK00		0x0800
++#define CAM0_PCLK00		0x0900
++#define CAM0_PCLK01		0x0904
++#define CAM0_SCLK		0x0a00
++#define CAM0_RXBYTE_S4_MUX	(BIT(4) | BIT(8) | BIT(12) | BIT(16))
++#define CAM0_RXBYTE_S4_GATE	GENMASK(7, 4)
++#define CAM0_MMU_STATUS		0x08
++#define CAM0_MMU_VERSION	0x34
++#define CAM0_MMU_V6		0x60020014
++
+ /* CSIS v3.4, confirmed by the read-only revision word at 0x00. */
+ #define CSIS_VERSION		0x00
+ #define CSIS7420_VERSION	0x9000100d
+@@ -48,6 +76,8 @@
+ #define CSIS_DYNAMIC_GATE	GENMASK(7, 4)
+ #define CSIS_INTMSK		0x10
+ #define CSIS_INTSRC		0x14
++#define CSIS_FS0		BIT(24)
++#define CSIS_FE0		BIT(20)
+ #define CSIS_INTSRC_ERRORS	GENMASK(19, 0)
+ #define CSIS_DPHYCTRL		0x24
+ #define CSIS_HSSETTLE		GENMASK(31, 24)
+@@ -89,6 +119,17 @@
+ #define FLITE_DMA_SEQ		0x100
+ #define FLITE_DMA_ADDR1		0x200
+ 
++/* The two FLITEs share SYSMMU_CAM0. Never change its mode under another DMA. */
++static atomic_t cam0_in_use = ATOMIC_INIT(0);
++
++/* The display shares M4S4. Registration must never implicitly start rear DMA. */
++static unsigned int rear_check;
++module_param(rear_check, uint, 0400);
++MODULE_PARM_DESC(rear_check, "Rear check at bind: 1 clocks, 2 CSIS ID, 3 CSI packets, 4 idle FLITE/MMU");
++static bool rear_dma;
++module_param(rear_dma, bool, 0400);
++MODULE_PARM_DESC(rear_dma, "Allow experimental rear STREAMON (off by default)");
++
+ struct cam_buffer {
+ 	struct vb2_v4l2_buffer vbuf;
+ 	struct list_head list;
+@@ -100,11 +141,15 @@ struct exynos7420_cam {
+ 	void __iomem *csis;
+ 	void __iomem *sysmmu;
+ 	void __iomem *phy_reset;
++	void __iomem *top0;
++	void __iomem *cam0;
+ 	struct regmap *pmu;
++	bool rear;
+ 	struct clk_bulk_data *clks;
+ 	int num_clks;
+ 	int irq;
+ 	u32 mmu_ctrl;
++	int last_stop_status;
+ 	u32 phy_isolation;
+ 	u32 phy_resetn;
+ 
+@@ -126,17 +171,34 @@ struct exynos7420_cam {
+ 	dma_addr_t discard_addr;
+ 	u64 timestamp;
+ 	u32 sequence;
++	u64 stream_id;
++	u64 delivered;
++	u64 discarded;
++	u64 bad_frames;
+ 	int active_slot;
+ 	bool frame_error;
++	bool lost_sync;
+ 	bool started;
+ };
+ 
+-static void cam_fill_format(struct v4l2_pix_format *format, u32 width, u32 height)
++/* Sensor colour-filter order from SM-G9209 Camera3 static metadata. */
++static u32 cam_mbus_code(const struct exynos7420_cam *cam)
++{
++	return cam->rear ? MEDIA_BUS_FMT_SGRBG10_1X10 : MEDIA_BUS_FMT_SRGGB10_1X10;
++}
++
++static u32 cam_fourcc(const struct exynos7420_cam *cam)
++{
++	return cam->rear ? V4L2_PIX_FMT_SGRBG10 : V4L2_PIX_FMT_SRGGB10;
++}
++
++static void cam_fill_format(const struct exynos7420_cam *cam, struct v4l2_pix_format *format,
++			    u32 width, u32 height)
+ {
+ 	*format = (struct v4l2_pix_format) {
+ 		.width = width,
+ 		.height = height,
+-		.pixelformat = V4L2_PIX_FMT_SBGGR10,
++		.pixelformat = cam_fourcc(cam),
+ 		.field = V4L2_FIELD_NONE,
+ 		.bytesperline = ALIGN(width * 2, 16),
+ 		.sizeimage = ALIGN(width * 2, 16) * height,
+@@ -196,6 +258,12 @@ static void cam_finish_frame(struct exynos7420_cam *cam)
+ 		buffer->vbuf.field = V4L2_FIELD_NONE;
+ 		vb2_buffer_done(&buffer->vbuf.vb2_buf, state);
+ 	}
++	if (cam->frame_error)
++		cam->bad_frames++;
++	else if (buffer)
++		cam->delivered++;
++	else
++		cam->discarded++;
+ 	cam->active_slot = -1;
+ 	cam->sequence++;
+ 	cam->frame_error = false;
+@@ -216,6 +284,11 @@ static irqreturn_t cam_irq(int irq, void *data)
+ 	slot = FIELD_GET(FLITE_CURRENT_SLOT, readl(cam->flite + FLITE_STATUS3));
+ 
+ 	spin_lock(&cam->dma_lock);
++	if (cam->lost_sync)
++		goto unlock;
++	/* Validate the new address before retiring any simultaneous frame end. */
++	if ((status & FLITE_IRQ_START) && (slot < 1 || slot > CAM_DMA_SLOTS))
++		goto lost_sync;
+ 	if (status & (FLITE_IRQ_OVF | FLITE_OVF_STATUS) || csi & CSIS_INTSRC_ERRORS) {
+ 		cam->frame_error = true;
+ 		dev_warn_ratelimited(cam->dev, "camera frame error: FLITE %#x CSI %#x\n",
+@@ -234,34 +307,88 @@ static irqreturn_t cam_irq(int irq, void *data)
+ 	}
+ 
+ 	if (status & FLITE_IRQ_START) {
+-		if (slot < 1 || slot > CAM_DMA_SLOTS || cam->active_slot >= 0)
++		if (cam->active_slot >= 0)
+ 			goto lost_sync;
+ 		cam->active_slot = slot - 1;
+ 		cam->timestamp = ktime_get_ns();
+ 	}
+ 
++unlock:
+ 	spin_unlock(&cam->dma_lock);
+ 	return IRQ_HANDLED;
+ 
+ lost_sync:
+ 	/* Hold every queued buffer until STREAMOFF has stopped the DMA. */
++	cam->lost_sync = true;
+ 	writel(readl(cam->flite + FLITE_CTRL) | FLITE_DMA_DISABLE | FLITE_IRQ_DISABLE,
+ 	       cam->flite + FLITE_CTRL);
+ 	vb2_queue_error(&cam->queue);
+ 	dev_warn_ratelimited(cam->dev, "lost FLITE buffer sequence (slot %u)\n", slot);
+-	spin_unlock(&cam->dma_lock);
+-	return IRQ_HANDLED;
++	goto unlock;
+ }
+ 
+-static void cam_flite_reset(struct exynos7420_cam *cam)
++static int cam_flite_reset(struct exynos7420_cam *cam)
+ {
+ 	u32 val = readl(cam->flite + FLITE_CTRL);
++	int ret;
+ 
+ 	writel(val | FLITE_RESET_REQ, cam->flite + FLITE_CTRL);
+-	readl_poll_timeout(cam->flite + FLITE_CTRL, val, val & FLITE_RESET_READY,
+-			   10, 1000);
++	ret = readl_poll_timeout(cam->flite + FLITE_CTRL, val, val & FLITE_RESET_READY,
++				 10, 1000);
++	if (ret) {
++		dev_warn_ratelimited(cam->dev, "FLITE reset ready timed out\n");
++		if (cam->rear) {
++			writel(val & ~FLITE_RESET_REQ, cam->flite + FLITE_CTRL);
++			return ret;
++		}
++	}
+ 	writel(val | FLITE_RESET, cam->flite + FLITE_CTRL);
+ 	fsleep(50);
++	return ret;
++}
++
++/* Boot clocks are shared with other users. Never switch a live mux here. */
++static int cam_rear_clocks(struct exynos7420_cam *cam, bool require_flite)
++{
++	u32 pll = readl(cam->top0 + TOP0_CAM_CON);
++	u32 select = readl(cam->top0 + TOP0_MUX00);
++	u32 parent = readl(cam->top0 + TOP0_MUX05);
++	u32 div = readl(cam->top0 + TOP0_DIV05);
++	u32 busy = readl(cam->top0 + TOP0_DIV_STAT05);
++	u32 top = readl(cam->top0 + TOP0_GATE05);
++	u32 trex = readl(cam->top0 + TOP0_GATE06);
++	u32 mux, lanes, aclk, pclk, apb, sclk;
++
++	if (rear_check)
++		dev_info(cam->dev, "CAM_PLL=%#x TOP00=%#x TOP05=%#x div=%#x busy=%#x gate=%#x/%#x\n",
++			 pll, select, parent, div, busy, top, trex);
++	/* Do not touch a downstream block behind a stopped or switching parent. */
++	if (!(trex & BIT(20)) || !(top & BIT(28)) || (busy & BIT(28)) ||
++	    FIELD_GET(GENMASK(30, 28), parent) != 6 ||
++	    (pll & TOP0_CAM_PLL_ON) != TOP0_CAM_PLL_ON || !(select & TOP0_CAM_PLL_SEL))
++		return -EHOSTDOWN;
++	if (require_flite && (!(top & BIT(24)) || (busy & BIT(24)) ||
++			      FIELD_GET(GENMASK(26, 24), parent) != 6))
++		return -EHOSTDOWN;
++
++	mux = readl(cam->cam0 + CAM0_MUX00);
++	lanes = readl(cam->cam0 + CAM0_MUX02);
++	aclk = readl(cam->cam0 + CAM0_ACLK00);
++	pclk = readl(cam->cam0 + CAM0_PCLK00);
++	apb = readl(cam->cam0 + CAM0_PCLK01);
++	sclk = readl(cam->cam0 + CAM0_SCLK);
++	if (rear_check)
++		dev_info(cam->dev, "CAM00 mux=%#x lanes=%#x aclk=%#x pclk=%#x apb=%#x sclk=%#x\n",
++			 mux, lanes, aclk, pclk, apb, sclk);
++	if (!(mux & BIT(0)) || !(mux & BIT(28)) || !(aclk & BIT(20)) ||
++	    !(aclk & pclk & BIT(16)) ||
++	    (lanes & CAM0_RXBYTE_S4_MUX) != CAM0_RXBYTE_S4_MUX ||
++	    (sclk & CAM0_RXBYTE_S4_GATE) != CAM0_RXBYTE_S4_GATE)
++		return -EHOSTDOWN;
++	if (require_flite && (!(mux & BIT(4)) || !(aclk & pclk & BIT(2)) ||
++			      !(aclk & BIT(23)) || !(apb & BIT(22))))
++		return -EHOSTDOWN;
++	return 0;
+ }
+ 
+ static int cam_phy_enable(struct exynos7420_cam *cam)
+@@ -281,6 +408,17 @@ static int cam_phy_enable(struct exynos7420_cam *cam)
+ 	if ((val & CAM_PD_ON) != CAM_PD_ON)
+ 		return -EIO;
+ 
++	if (cam->rear) {
++		/* M4S4 is shared with the display. Even a reset pulse blanks it. */
++		ret = regmap_read(cam->pmu, CAM_M4S4_CTRL, &val);
++		if (ret)
++			return ret;
++		if (!(val & CAM_M4S4_ENABLE) ||
++		    !(readl(cam->phy_reset) & CAM_M4S4_RESETN))
++			return -EHOSTDOWN;
++		return cam_rear_clocks(cam, rear_dma || rear_check == 4);
++	}
++
+ 	ret = regmap_read(cam->pmu, CAM_M0S2_CTRL, &cam->phy_isolation);
+ 	if (ret)
+ 		return ret;
+@@ -299,7 +437,11 @@ static int cam_phy_enable(struct exynos7420_cam *cam)
+ 
+ static void cam_phy_restore(struct exynos7420_cam *cam)
+ {
+-	u32 val = readl(cam->phy_reset);
++	u32 val;
++
++	if (cam->rear)
++		return;
++	val = readl(cam->phy_reset);
+ 
+ 	writel((val & ~CAM_M0S2_RESETN) | cam->phy_resetn, cam->phy_reset);
+ 	regmap_update_bits(cam->pmu, CAM_M0S2_CTRL, CAM_M0S2_ENABLE,
+@@ -308,12 +450,14 @@ static void cam_phy_restore(struct exynos7420_cam *cam)
+ 
+ static int cam_csi_start(struct exynos7420_cam *cam)
+ {
+-	u32 val;
++	u32 val, dphy;
+ 	int ret;
+ 
+ 	if (readl(cam->csis + CSIS_VERSION) != CSIS7420_VERSION)
+ 		return -ENODEV;
+ 
++	/* Preserve the rear wrapper's unrelated analog configuration across reset. */
++	dphy = cam->rear ? readl(cam->csis + CSIS_DPHYCTRL) : 0;
+ 	val = readl(cam->csis + CSIS_CTRL);
+ 	writel(val | CSIS_RESET, cam->csis + CSIS_CTRL);
+ 	ret = readl_poll_timeout(cam->csis + CSIS_CTRL, val, !(val & CSIS_RESET),
+@@ -333,11 +477,15 @@ static int cam_csi_start(struct exynos7420_cam *cam)
+ 	writel((val & ~CSIS_DYNAMIC_GATE) | CSIS_EXTCLK, cam->csis + CSIS_CLKCTRL);
+ 	val = readl(cam->csis + CSIS_CTRL);
+ 	val &= ~(CSIS_LANES | CSIS_INTERLEAVE | CSIS_ENABLE);
+-	val |= FIELD_PREP(CSIS_LANES, 1);
++	val |= FIELD_PREP(CSIS_LANES, cam->rear ? 3 : 1);
+ 	writel(val, cam->csis + CSIS_CTRL);
+ 	writel(val | CSIS_UPDATE_SHADOW, cam->csis + CSIS_CTRL);
+ 
+-	writel(FIELD_PREP(CSIS_HSSETTLE, 22) | GENMASK(2, 0), cam->csis + CSIS_DPHYCTRL);
++	val = cam->rear ? (cam->format.width == 5328 ? 31 : 15) : 22;
++	dphy &= ~(CSIS_HSSETTLE | CSIS_DPHY_ENABLE);
++	dphy |= FIELD_PREP(CSIS_HSSETTLE, val);
++	dphy |= cam->rear ? GENMASK(4, 0) : GENMASK(2, 0);
++	writel(dphy, cam->csis + CSIS_DPHYCTRL);
+ 	writel(readl(cam->csis + CSIS_CTRL) | CSIS_ENABLE, cam->csis + CSIS_CTRL);
+ 	return 0;
+ }
+@@ -349,6 +497,185 @@ static void cam_csi_stop(struct exynos7420_cam *cam)
+ 	       cam->csis + CSIS_DPHYCTRL);
+ }
+ 
++/* Preparation is slow. Verify the final locked sensor format and PHY again. */
++static int cam_prepare_rear(struct exynos7420_cam *cam)
++{
++	struct v4l2_subdev_format fmt = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
++	int ret;
++
++	ret = v4l2_subdev_call(cam->sensor, video, pre_streamon, 0);
++	if (ret)
++		return ret;
++	ret = v4l2_subdev_call_state_active(cam->sensor, pad, get_fmt, &fmt);
++	if (!ret && (fmt.format.width != cam->format.width ||
++		     fmt.format.height != cam->format.height ||
++		     fmt.format.code != cam_mbus_code(cam)))
++		ret = -EPIPE;
++	if (!ret)
++		ret = cam_phy_enable(cam);
++	if (!ret && (readl(cam->csis + CSIS_CTRL) & (CSIS_ENABLE | CSIS_RESET)))
++		ret = -EBUSY;
++	if (ret)
++		v4l2_subdev_call(cam->sensor, video, post_streamoff);
++	return ret;
++}
++
++/* No FLITE, SYSMMU, IRQ enable, shared PHY reset or DMA in the packet test. */
++static int cam_check_packets(struct exynos7420_cam *cam)
++{
++	static const u32 regs[] = {
++		CSIS_CLKCTRL, CSIS_CONFIG0, CSIS_RESOL0, CSIS_SYNC0,
++		CSIS_DPHYCTRL, CSIS_CTRL, CSIS_INTMSK,
++	};
++	u32 saved[ARRAY_SIZE(regs)], errors = 0;
++	unsigned int i, starts = 0, ends = 0;
++	int ret, off;
++
++	if (readl(cam->csis + CSIS_CTRL) & (CSIS_ENABLE | CSIS_RESET))
++		return -EBUSY;
++	ret = cam_prepare_rear(cam);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		saved[i] = readl(cam->csis + regs[i]);
++	dev_info(cam->dev, "checking CSI0 packets, no DMA\n");
++	ret = cam_csi_start(cam);
++	if (ret)
++		goto restore;
++	ret = v4l2_subdev_enable_streams(cam->sensor, 0, BIT_ULL(0));
++	if (ret)
++		goto stop;
++	for (i = 0; i < 250 && ends < 4; i++) {
++		u32 status = readl(cam->csis + CSIS_INTSRC);
++
++		if (status)
++			writel(status, cam->csis + CSIS_INTSRC);
++		if (status & CSIS_FS0)
++			starts++;
++		if (status & CSIS_FE0)
++			ends++;
++		errors |= status & CSIS_INTSRC_ERRORS;
++		usleep_range(1000, 1500);
++	}
++	ret = v4l2_subdev_disable_streams(cam->sensor, 0, BIT_ULL(0));
++	dev_info(cam->dev, "CSI0 VC0 starts=%u ends=%u errors=%#x\n",
++		 starts, ends, errors);
++	if (!ret && (errors || starts < 3 || ends < 3))
++		ret = errors ? -EIO : -ETIMEDOUT;
++stop:
++	cam_csi_stop(cam);
++	writel(readl(cam->csis + CSIS_INTSRC), cam->csis + CSIS_INTSRC);
++restore:
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		writel(saved[i], cam->csis + regs[i]);
++	off = v4l2_subdev_call(cam->sensor, video, post_streamoff);
++	return ret ?: off;
++}
++
++/* Only the idle, blocked boot mapping or an existing bypass is understood. */
++static int cam_rear_mmu_idle(struct exynos7420_cam *cam)
++{
++	u32 version = readl(cam->sysmmu + CAM0_MMU_VERSION);
++	u32 ctrl = readl(cam->sysmmu);
++	u32 status = readl(cam->sysmmu + CAM0_MMU_STATUS);
++
++	if (rear_check)
++		dev_info(cam->dev, "SYSMMU version=%#x ctrl=%#x status=%#x\n",
++			 version, ctrl, status);
++	if (version != CAM0_MMU_V6)
++		return -ENODEV;
++	if (!((ctrl == 3 && (status & BIT(0))) || (!ctrl && !(status & BIT(0)))))
++		return -EBUSY;
++	cam->mmu_ctrl = ctrl;
++	return 0;
++}
++
++static int cam_set_mmu(struct exynos7420_cam *cam, u32 ctrl)
++{
++	u32 val;
++
++	writel(ctrl, cam->sysmmu);
++	if (readl(cam->sysmmu) != ctrl)
++		return -EIO;
++	if (!cam->rear)
++		return 0;
++	/* A posted CTRL write alone does not prove that the block has drained. */
++	return readl_poll_timeout(cam->sysmmu + CAM0_MMU_STATUS, val,
++				  (val & BIT(0)) == (ctrl & BIT(0)), 10, 1000);
++}
++
++static int cam_restore_mmu(struct exynos7420_cam *cam)
++{
++	int ret = cam_set_mmu(cam, cam->mmu_ctrl);
++
++	if (ret)
++		dev_err(cam->dev, "failed to restore SYSMMU control %#x\n", cam->mmu_ctrl);
++	return ret;
++}
++
++/* This board's rear FLITE writes physical addresses with SYSMMU bypassed.
++ * A 32-bit mask alone does not exclude an IOVA or a bus translation.
++ * Do not guess the mapping of a different platform configuration.
++ */
++static int cam_rear_dma_mapping(struct device *dev)
++{
++	if (device_iommu_mapped(dev) || dev->dma_range_map)
++		return -EOPNOTSUPP;
++	return 0;
++}
++
++static int cam_rear_dma_span(dma_addr_t addr, u32 size)
++{
++	if (!addr || !size || !IS_ALIGNED(addr, 16) || !IS_ALIGNED(size, 16))
++		return -EINVAL;
++	if (addr > U32_MAX || size - 1 > U32_MAX - addr)
++		return -ERANGE;
++	return 0;
++}
++
++static int cam_rear_check(struct exynos7420_cam *cam)
++{
++	struct i2c_client *sensor;
++	u32 version, capture;
++	int ret;
++
++	if (!cam->sensor)
++		return -ENOLINK;
++	sensor = i2c_verify_client(cam->sensor->dev);
++	if (!sensor || sensor->addr != 0x2d || strcmp(sensor->name, "s5k2p2"))
++		return -ENODEV;
++	if (!rear_check)
++		return 0;
++	if (rear_check > 4 || rear_dma)
++		return -EINVAL;
++	if (atomic_cmpxchg(&cam0_in_use, 0, 1))
++		return -EBUSY;
++	dev_info(cam->dev, "rear check %u, verifying domains and shared PHY\n", rear_check);
++	ret = cam_phy_enable(cam);
++	if (ret || rear_check == 1)
++		goto out;
++	if (rear_check == 4) {
++		ret = cam_rear_dma_mapping(cam->dev);
++		if (ret)
++			goto out;
++		dev_info(cam->dev, "reading idle FLITE0 capture and SYSMMU control\n");
++		capture = readl(cam->flite + FLITE_CAPTURE);
++		dev_info(cam->dev, "FLITE0 capture=%#x\n", capture);
++		ret = capture & FLITE_CAPTURE_ENABLE ? -EBUSY : cam_rear_mmu_idle(cam);
++		goto out;
++	}
++	version = readl(cam->csis + CSIS_VERSION);
++	dev_info(cam->dev, "CSIS0 version=%#x\n", version);
++	if (version != CSIS7420_VERSION)
++		ret = -ENODEV;
++	else if (rear_check == 3)
++		ret = cam_check_packets(cam);
++out:
++	atomic_set(&cam0_in_use, 0);
++	dev_info(cam->dev, "rear check %u returned %d\n", rear_check, ret);
++	return ret;
++}
++
+ static int cam_queue_setup(struct vb2_queue *queue, unsigned int *buffers,
+ 			   unsigned int *planes, unsigned int sizes[],
+ 			   struct device *alloc_devs[])
+@@ -358,6 +685,9 @@ static int cam_queue_setup(struct vb2_queue *queue, unsigned int *buffers,
+ 	if (*planes)
+ 		return *planes == 1 && sizes[0] >= cam->format.sizeimage ? 0 : -EINVAL;
+ 
++	/* Reserve space for the discard target in the 96 MiB CMA area. */
++	if (cam->rear && cam->format.width == 5328)
++		*buffers = min(*buffers, 2U);
+ 	*planes = 1;
+ 	sizes[0] = cam->format.sizeimage;
+ 	return 0;
+@@ -369,6 +699,13 @@ static int cam_buffer_prepare(struct vb2_buffer *vb)
+ 
+ 	if (vb2_plane_size(vb, 0) < cam->format.sizeimage)
+ 		return -EINVAL;
++	if (cam->rear) {
++		dma_addr_t addr = vb2_dma_contig_plane_dma_addr(vb, 0);
++		int ret = cam_rear_dma_span(addr, cam->format.sizeimage);
++
++		if (ret)
++			return ret;
++	}
+ 	vb2_set_plane_payload(vb, 0, cam->format.sizeimage);
+ 	return 0;
+ }
+@@ -387,26 +724,46 @@ static void cam_buffer_queue(struct vb2_buffer *vb)
+ 
+ static void cam_hw_stop(struct exynos7420_cam *cam, bool stop_sensor)
+ {
++	int status = 0, ret;
+ 	u32 val;
+ 
++	if (cam->rear)
++		dev_info(cam->dev, "rear DMA stopping FLITE0, sensor active %u\n", stop_sensor);
+ 	writel(0, cam->flite + FLITE_CAPTURE);
+ 	/* Keep the D-PHY running while FLITE drains the last DMA transaction. */
+-	if (stop_sensor)
+-		readl_poll_timeout(cam->flite + FLITE_STATUS2, val,
+-				   val & FLITE_LAST_CAPTURE, 200, 70000);
++	if (stop_sensor) {
++		status = readl_poll_timeout(cam->flite + FLITE_STATUS2, val,
++					    val & FLITE_LAST_CAPTURE, 200, 70000);
++		if (status)
++			dev_warn_ratelimited(cam->dev, "FLITE drain timed out, status2=%#x\n", val);
++	}
+ 
+ 	disable_irq(cam->irq);
+ 	writel(0, cam->flite + FLITE_DMA_SEQ);
+ 	writel(FLITE_LOCAL_DISABLE | FLITE_DMA_DISABLE | FLITE_IRQ_DISABLE,
+ 	       cam->flite + FLITE_CTRL);
+-	cam_flite_reset(cam);
+-	if (stop_sensor)
+-		v4l2_subdev_disable_streams(cam->sensor, 0, BIT_ULL(0));
++	ret = cam_flite_reset(cam);
++	status = status ?: ret;
++	if (stop_sensor) {
++		ret = v4l2_subdev_disable_streams(cam->sensor, 0, BIT_ULL(0));
++		status = status ?: ret;
++	}
+ 
+ 	cam_csi_stop(cam);
+-	writel(cam->mmu_ctrl, cam->sysmmu);
+-	readl(cam->sysmmu);
++	ret = cam_restore_mmu(cam);
++	status = status ?: ret;
+ 	cam_phy_restore(cam);
++	if (cam->rear) {
++		ret = v4l2_subdev_call(cam->sensor, video, post_streamoff);
++		status = status ?: ret;
++		if (ret)
++			dev_err(cam->dev, "rear sensor shutdown failed: %d\n", ret);
++		dev_info(cam->dev, "rear DMA shutdown status %d\n", status);
++	}
++	/* VB2 stop_streaming has no return value. Preserve the first error
++	 * even if later cleanup succeeds, without skipping any cleanup step.
++	 */
++	WRITE_ONCE(cam->last_stop_status, status);
+ }
+ 
+ static int cam_start_streaming(struct vb2_queue *queue, unsigned int count)
+@@ -419,17 +776,30 @@ static int cam_start_streaming(struct vb2_queue *queue, unsigned int count)
+ 	ret = -ENOLINK;
+ 	if (!cam->sensor)
+ 		goto return_buffers;
++	if (cam->rear) {
++		if (!rear_dma || rear_check) {
++			ret = -EACCES;
++			goto return_buffers;
++		}
++		ret = cam_rear_dma_mapping(cam->dev);
++		if (ret)
++			goto return_buffers;
++	}
+ 	ret = v4l2_subdev_call_state_active(cam->sensor, pad, get_fmt, &sensor_fmt);
+ 	if (ret)
+ 		goto return_buffers;
+ 	if (sensor_fmt.format.width != fmt->width || sensor_fmt.format.height != fmt->height ||
+-	    sensor_fmt.format.code != CAM_MBUS_CODE) {
++	    sensor_fmt.format.code != cam_mbus_code(cam)) {
+ 		ret = -EPIPE;
+ 		goto return_buffers;
+ 	}
++	if (atomic_cmpxchg(&cam0_in_use, 0, 1)) {
++		ret = -EBUSY;
++		goto return_buffers;
++	}
+ 	ret = video_device_pipeline_start(&cam->video, &cam->pipe);
+ 	if (ret)
+-		goto return_buffers;
++		goto release_cam0;
+ 
+ 	cam->discard = dma_alloc_coherent(cam->dev, fmt->sizeimage,
+ 					  &cam->discard_addr, GFP_KERNEL);
+@@ -437,26 +807,60 @@ static int cam_start_streaming(struct vb2_queue *queue, unsigned int count)
+ 		ret = -ENOMEM;
+ 		goto stop_pipeline;
+ 	}
++	if (cam->rear) {
++		ret = cam_rear_dma_span(cam->discard_addr, fmt->sizeimage);
++		if (ret)
++			goto free_discard;
++		dev_info(cam->dev, "rear DMA %ux%u checking PHY, clocks and idle state\n",
++			 fmt->width, fmt->height);
++	}
+ 	ret = cam_phy_enable(cam);
+ 	if (ret)
+ 		goto free_discard;
+ 	ret = clk_bulk_prepare_enable(cam->num_clks, cam->clks);
+ 	if (ret)
+ 		goto restore_phy;
++	if (cam->rear && ((readl(cam->csis + CSIS_CTRL) & (CSIS_ENABLE | CSIS_RESET)) ||
++			  (readl(cam->flite + FLITE_CAPTURE) & FLITE_CAPTURE_ENABLE))) {
++		ret = -EBUSY;
++		goto disable_clocks;
++	}
++	if (cam->rear) {
++		dev_info(cam->dev, "rear DMA preparing sensor and CSIS0\n");
++		ret = cam_prepare_rear(cam);
++		if (ret)
++			goto disable_clocks;
++		if (readl(cam->flite + FLITE_CAPTURE) & FLITE_CAPTURE_ENABLE) {
++			ret = -EBUSY;
++			goto unprepare;
++		}
++	}
+ 	ret = cam_csi_start(cam);
+ 	if (ret)
+-		goto disable_clocks;
++		goto unprepare;
+ 
+ 	/* Boot CTRL can be 0x3. FLITE needs physical DMA addresses here. */
+-	cam->mmu_ctrl = readl(cam->sysmmu);
+-	writel(0, cam->sysmmu);
+-	if (readl(cam->sysmmu)) {
+-		writel(cam->mmu_ctrl, cam->sysmmu);
+-		ret = -EIO;
++	if (cam->rear) {
++		dev_info(cam->dev, "rear DMA checking SYSMMU before bypass\n");
++		ret = cam_rear_mmu_idle(cam);
++		if (ret)
++			goto stop_csi;
++	} else {
++		cam->mmu_ctrl = readl(cam->sysmmu);
++	}
++	ret = cam_set_mmu(cam, 0);
++	if (ret) {
++		cam_restore_mmu(cam);
+ 		goto stop_csi;
+ 	}
+ 
+-	cam_flite_reset(cam);
++	if (cam->rear)
++		dev_info(cam->dev, "rear DMA SYSMMU bypass confirmed, resetting FLITE0\n");
++	ret = cam_flite_reset(cam);
++	if (ret && cam->rear) {
++		cam_restore_mmu(cam);
++		goto stop_csi;
++	}
+ 	writel(0, cam->flite + FLITE_DMA_SEQ);
+ 	writel((fmt->width << 16) | fmt->height, cam->flite + FLITE_SRC_SIZE);
+ 	writel(0, cam->flite + FLITE_WIN_OFFSET);
+@@ -468,14 +872,22 @@ static int cam_start_streaming(struct vb2_queue *queue, unsigned int count)
+ 	writel(0, cam->flite + FLITE_STATUS2);
+ 	writel(readl(cam->flite + FLITE_STATUS), cam->flite + FLITE_STATUS);
+ 
++	spin_lock_irq(&cam->dma_lock);
++	cam->delivered = 0;
++	cam->discarded = 0;
++	cam->bad_frames = 0;
+ 	cam->sequence = 0;
+ 	cam->active_slot = -1;
+ 	cam->frame_error = false;
++	cam->lost_sync = false;
++	spin_unlock_irq(&cam->dma_lock);
+ 	cam_slot_queue(cam, 0);
+ 	cam_slot_queue(cam, 1);
+ 	writel(GENMASK(1, 0), cam->flite + FLITE_DMA_SEQ);
+ 	writel(FIELD_PREP(FLITE_RAW_FORMAT, CAM_RAW10) | FLITE_LOCAL_DISABLE |
+ 	       FLITE_MIPI | FLITE_MASK_LAST, cam->flite + FLITE_CTRL);
++	if (cam->rear)
++		dev_info(cam->dev, "rear DMA slots ready, enabling IRQ and capture\n");
+ 	enable_irq(cam->irq);
+ 	writel(FLITE_CAPTURE_ENABLE, cam->flite + FLITE_CAPTURE);
+ 
+@@ -485,11 +897,19 @@ static int cam_start_streaming(struct vb2_queue *queue, unsigned int count)
+ 		clk_bulk_disable_unprepare(cam->num_clks, cam->clks);
+ 		goto free_discard;
+ 	}
++	if (cam->rear)
++		dev_info(cam->dev, "rear DMA sensor stream enabled\n");
++	spin_lock_irq(&cam->dma_lock);
++	cam->stream_id = ktime_get_ns();
++	spin_unlock_irq(&cam->dma_lock);
+ 	cam->started = true;
+ 	return 0;
+ 
+ stop_csi:
+ 	cam_csi_stop(cam);
++unprepare:
++	if (cam->rear)
++		v4l2_subdev_call(cam->sensor, video, post_streamoff);
+ disable_clocks:
+ 	clk_bulk_disable_unprepare(cam->num_clks, cam->clks);
+ restore_phy:
+@@ -498,6 +918,8 @@ free_discard:
+ 	dma_free_coherent(cam->dev, fmt->sizeimage, cam->discard, cam->discard_addr);
+ stop_pipeline:
+ 	video_device_pipeline_stop(&cam->video);
++release_cam0:
++	atomic_set(&cam0_in_use, 0);
+ return_buffers:
+ 	cam_return_buffers(cam, VB2_BUF_STATE_QUEUED);
+ 	return ret;
+@@ -508,12 +930,16 @@ static void cam_stop_streaming(struct vb2_queue *queue)
+ 	struct exynos7420_cam *cam = vb2_get_drv_priv(queue);
+ 
+ 	if (cam->started) {
++		spin_lock_irq(&cam->dma_lock);
++		cam->stream_id = 0;
++		spin_unlock_irq(&cam->dma_lock);
+ 		cam_hw_stop(cam, true);
+ 		clk_bulk_disable_unprepare(cam->num_clks, cam->clks);
+ 		dma_free_coherent(cam->dev, cam->format.sizeimage, cam->discard,
+ 				  cam->discard_addr);
+ 		video_device_pipeline_stop(&cam->video);
+ 		cam->started = false;
++		atomic_set(&cam0_in_use, 0);
+ 	}
+ 	cam_return_buffers(cam, VB2_BUF_STATE_ERROR);
+ }
+@@ -538,9 +964,11 @@ static int cam_querycap(struct file *file, void *fh, struct v4l2_capability *cap
+ 
+ static int cam_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *fmt)
+ {
+-	if (fmt->index || (fmt->mbus_code && fmt->mbus_code != CAM_MBUS_CODE))
++	struct exynos7420_cam *cam = video_drvdata(file);
++
++	if (fmt->index || (fmt->mbus_code && fmt->mbus_code != cam_mbus_code(cam)))
+ 		return -EINVAL;
+-	fmt->pixelformat = V4L2_PIX_FMT_SBGGR10;
++	fmt->pixelformat = cam_fourcc(cam);
+ 	return 0;
+ }
+ 
+@@ -549,14 +977,14 @@ static int cam_enum_framesizes(struct file *file, void *fh, struct v4l2_frmsizee
+ 	struct exynos7420_cam *cam = video_drvdata(file);
+ 	struct v4l2_subdev_frame_size_enum size = {
+ 		.index = fse->index,
+-		.code = CAM_MBUS_CODE,
++		.code = cam_mbus_code(cam),
+ 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+ 	};
+ 	int ret;
+ 
+ 	if (!cam->sensor)
+ 		return -ENOLINK;
+-	if (fse->pixel_format != V4L2_PIX_FMT_SBGGR10)
++	if (fse->pixel_format != cam_fourcc(cam))
+ 		return -EINVAL;
+ 	ret = v4l2_subdev_call_state_active(cam->sensor, pad, enum_frame_size, &size);
+ 	if (ret)
+@@ -580,7 +1008,7 @@ static int cam_try_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
+ {
+ 	struct exynos7420_cam *cam = video_drvdata(file);
+ 	struct v4l2_subdev_frame_size_enum size = {
+-		.code = CAM_MBUS_CODE,
++		.code = cam_mbus_code(cam),
+ 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+ 	};
+ 	struct v4l2_pix_format *pix = &fmt->fmt.pix;
+@@ -608,7 +1036,7 @@ static int cam_try_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
+ 	if (!size.index)
+ 		return ret;
+ 
+-	cam_fill_format(pix, width, height);
++	cam_fill_format(cam, pix, width, height);
+ 	return 0;
+ }
+ 
+@@ -704,6 +1132,55 @@ static void cam_v4l2_release(struct v4l2_device *v4l2)
+ 	kfree(cam);
+ }
+ 
++/* A single snapshot keeps the counts coherent across IRQs and restarts.
++ * No power management, device registers or image data are accessed.
++ */
++static ssize_t g9209_frame_counts_show(struct device *dev, struct device_attribute *attr,
++				       char *buf)
++{
++	struct exynos7420_cam *cam = dev_get_drvdata(dev);
++	u64 stream, delivered, discarded, bad;
++	unsigned long flags;
++	bool lost;
++
++	spin_lock_irqsave(&cam->dma_lock, flags);
++	stream = cam->stream_id;
++	delivered = cam->delivered;
++	discarded = cam->discarded;
++	bad = cam->bad_frames;
++	lost = cam->lost_sync;
++	spin_unlock_irqrestore(&cam->dma_lock, flags);
++
++	return sysfs_emit(buf, "%llu %llu %llu %llu %u\n",
++			  stream, delivered, discarded, bad, lost);
++}
++static DEVICE_ATTR_RO(g9209_frame_counts);
++
++static ssize_t g9209_side_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct exynos7420_cam *cam = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", cam->rear ? "rear" : "front");
++}
++static DEVICE_ATTR_RO(g9209_side);
++
++static ssize_t g9209_last_stop_status_show(struct device *dev, struct device_attribute *attr,
++					   char *buf)
++{
++	struct exynos7420_cam *cam = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(cam->last_stop_status));
++}
++static DEVICE_ATTR_RO(g9209_last_stop_status);
++
++static struct attribute *cam_stats_attrs[] = {
++	&dev_attr_g9209_last_stop_status.attr,
++	&dev_attr_g9209_frame_counts.attr,
++	&dev_attr_g9209_side.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(cam_stats);
++
+ static int cam_video_register(struct exynos7420_cam *cam)
+ {
+ 	struct video_device *video = &cam->video;
+@@ -719,7 +1196,12 @@ static int cam_video_register(struct exynos7420_cam *cam)
+ 		.mem_ops = &vb2_dma_contig_memops,
+ 		.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC |
+ 				   V4L2_BUF_FLAG_TSTAMP_SRC_SOE,
+-		.min_queued_buffers = CAM_DMA_SLOTS,
++		/*
++		 * VB2 enforces at least min_queued_buffers + 1 allocations.
++		 * Rear stills have one 32 MB input plus the private discard
++		 * allocation. The two slots may start on discard until QBUF.
++		 */
++		.min_queued_buffers = cam->rear ? 0 : CAM_DMA_SLOTS,
+ 		.lock = &cam->lock,
+ 		.dev = cam->dev,
+ 	};
+@@ -728,6 +1210,7 @@ static int cam_video_register(struct exynos7420_cam *cam)
+ 		return ret;
+ 
+ 	strscpy(video->name, CAM_NAME, sizeof(video->name));
++	video->dev.groups = cam_stats_groups;
+ 	video->v4l2_dev = &cam->v4l2;
+ 	video->fops = &cam_file_ops;
+ 	video->ioctl_ops = &cam_ioctl_ops;
+@@ -745,6 +1228,69 @@ static int cam_video_register(struct exynos7420_cam *cam)
+ 	return video_register_device(video, VFL_TYPE_VIDEO, -1);
+ }
+ 
++/*
++ * This board has no spare space for a second receiver node in its boot DT.
++ * The rear module instantiates a child of the adapter and passes its bus ID.
++ * Map only the shared SYSMMU and reset register through the front resources.
++ */
++static int cam_rear_resources(struct exynos7420_cam *cam)
++{
++	struct device_node *front;
++	struct resource resource;
++	int ret;
++
++	front = of_find_compatible_node(NULL, NULL, "samsung,exynos7420-front-camera");
++	if (!front)
++		return -ENODEV;
++	cam->pmu = syscon_regmap_lookup_by_phandle(front, "samsung,pmu-syscon");
++	ret = of_address_to_resource(front, 2, &resource);
++	if (ret)
++		goto out;
++	cam->sysmmu = devm_ioremap(cam->dev, resource.start, resource_size(&resource));
++	ret = of_address_to_resource(front, 3, &resource);
++	if (ret)
++		goto out;
++	cam->phy_reset = devm_ioremap(cam->dev, resource.start, resource_size(&resource));
++	cam->top0 = devm_ioremap(cam->dev, 0x105d0000, SZ_4K);
++	cam->cam0 = devm_ioremap(cam->dev, 0x144d0000, SZ_4K);
++	if (!cam->sysmmu || !cam->phy_reset || !cam->top0 || !cam->cam0)
++		ret = -ENOMEM;
++out:
++	of_node_put(front);
++	return ret;
++}
++
++static void release_irq_mapping(void *data)
++{
++	irq_dispose_mapping((uintptr_t)data);
++}
++
++static int cam_rear_irq(struct device *dev)
++{
++	struct of_phandle_args spec = { .args_count = 3, .args = { 0, 133, 4 } };
++	struct irq_domain *domain;
++	bool mapped;
++	unsigned int irq;
++	int ret;
++
++	spec.np = of_find_compatible_node(NULL, NULL, "arm,gic-400");
++	if (!spec.np)
++		return -ENODEV;
++	domain = irq_find_host(spec.np);
++	/* GIC SPIs start at INTID 32. Do not dispose an existing mapping. */
++	mapped = domain && irq_find_mapping(domain, 32 + spec.args[1]);
++	irq = irq_create_of_mapping(&spec);
++	of_node_put(spec.np);
++	if (!irq)
++		return -ENXIO;
++	if (!mapped) {
++		ret = devm_add_action_or_reset(dev, release_irq_mapping, (void *)(uintptr_t)irq);
++		if (ret)
++			return ret;
++	}
++	return irq;
++}
++
+ static int cam_probe(struct platform_device *pdev)
+ {
+ 	struct v4l2_async_connection *asc;
+@@ -760,42 +1306,70 @@ static int cam_probe(struct platform_device *pdev)
+ 	cam->dev = dev;
+ 	cam->flite = devm_platform_ioremap_resource(pdev, 0);
+ 	cam->csis = devm_platform_ioremap_resource(pdev, 1);
+-	cam->sysmmu = devm_platform_ioremap_resource(pdev, 2);
+-	cam->phy_reset = devm_platform_ioremap_resource(pdev, 3);
+-	if (IS_ERR(cam->flite) || IS_ERR(cam->csis) ||
+-	    IS_ERR(cam->sysmmu) || IS_ERR(cam->phy_reset)) {
++	if (IS_ERR(cam->flite) || IS_ERR(cam->csis)) {
+ 		ret = -ENODEV;
+ 		goto free_cam;
+ 	}
+-	cam->pmu = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,pmu-syscon");
++	cam->rear = !dev->of_node;
++	if (cam->rear) {
++		struct i2c_adapter *adapter = i2c_verify_adapter(dev->parent);
++		const int *bus = dev_get_platdata(dev);
++
++		if (!adapter || !bus || *bus != adapter->nr ||
++		    !of_node_name_eq(adapter->dev.of_node, "i2c-camera-rear")) {
++			ret = -ENODEV;
++			goto free_cam;
++		}
++		ret = cam_rear_resources(cam);
++		if (ret)
++			goto free_cam;
++	} else {
++		cam->sysmmu = devm_platform_ioremap_resource(pdev, 2);
++		cam->phy_reset = devm_platform_ioremap_resource(pdev, 3);
++		if (IS_ERR(cam->sysmmu) || IS_ERR(cam->phy_reset)) {
++			ret = -ENODEV;
++			goto free_cam;
++		}
++		cam->pmu = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,pmu-syscon");
++		cam->num_clks = devm_clk_bulk_get_all(dev, &cam->clks);
++		if (cam->num_clks <= 0) {
++			ret = dev_err_probe(dev, cam->num_clks ?: -EINVAL,
++					    "missing camera clocks\n");
++			goto free_cam;
++		}
++	}
+ 	if (IS_ERR(cam->pmu)) {
+ 		ret = PTR_ERR(cam->pmu);
+ 		goto free_cam;
+ 	}
+-	cam->num_clks = devm_clk_bulk_get_all(dev, &cam->clks);
+-	if (cam->num_clks <= 0) {
+-		ret = dev_err_probe(dev, cam->num_clks ?: -EINVAL, "missing camera clocks\n");
+-		goto free_cam;
+-	}
+ 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret)
+ 		goto free_cam;
+-	ret = platform_get_irq(pdev, 0);
+-	if (ret < 0)
+-		goto free_cam;
+-	cam->irq = ret;
+-	ret = devm_request_irq(dev, cam->irq, cam_irq, IRQF_NO_AUTOEN, CAM_NAME, cam);
+-	if (ret)
++	if (cam->rear && (rear_check > 4 || (rear_check && rear_dma))) {
++		ret = -EINVAL;
+ 		goto free_cam;
++	}
++	if (!cam->rear || rear_dma) {
++		ret = cam->rear ? cam_rear_irq(dev) : platform_get_irq(pdev, 0);
++		if (ret < 0)
++			goto free_cam;
++		cam->irq = ret;
++		ret = devm_request_irq(dev, cam->irq, cam_irq, IRQF_NO_AUTOEN, CAM_NAME, cam);
++		if (ret)
++			goto free_cam;
++	}
+ 
+ 	spin_lock_init(&cam->dma_lock);
+ 	mutex_init(&cam->lock);
+ 	INIT_LIST_HEAD(&cam->pending);
+-	cam_fill_format(&cam->format, 1304, 980);
++	cam_fill_format(cam, &cam->format, cam->rear ? 2664 : 1304,
++			cam->rear ? 1500 : 980);
+ 
+ 	media_device_init(&cam->media);
+ 	cam->media.dev = dev;
+-	strscpy(cam->media.model, "Exynos 7420 Front Camera", sizeof(cam->media.model));
++	strscpy(cam->media.model,
++		cam->rear ? "Exynos 7420 Rear Camera" : "Exynos 7420 Front Camera",
++		sizeof(cam->media.model));
+ 	strscpy(cam->media.driver_name, CAM_NAME, sizeof(cam->media.driver_name));
+ 	cam->v4l2.mdev = &cam->media;
+ 	cam->v4l2.release = cam_v4l2_release;
+@@ -809,14 +1383,21 @@ static int cam_probe(struct platform_device *pdev)
+ 
+ 	v4l2_async_nf_init(&cam->notifier, &cam->v4l2);
+ 	cam->notifier.ops = &cam_notify_ops;
+-	ep = fwnode_graph_get_next_endpoint(dev_fwnode(dev), NULL);
+-	if (!ep) {
+-		ret = -EINVAL;
+-		goto cleanup_notifier;
+-	}
+-	asc = v4l2_async_nf_add_fwnode_remote(&cam->notifier, ep,
++	if (cam->rear) {
++		const int *bus = dev_get_platdata(dev);
++
++		asc = v4l2_async_nf_add_i2c(&cam->notifier, *bus, 0x2d,
+ 					    struct v4l2_async_connection);
+-	fwnode_handle_put(ep);
++	} else {
++		ep = fwnode_graph_get_next_endpoint(dev_fwnode(dev), NULL);
++		if (!ep) {
++			ret = -EINVAL;
++			goto cleanup_notifier;
++		}
++		asc = v4l2_async_nf_add_fwnode_remote(&cam->notifier, ep,
++						       struct v4l2_async_connection);
++		fwnode_handle_put(ep);
++	}
+ 	if (IS_ERR(asc)) {
+ 		ret = PTR_ERR(asc);
+ 		goto cleanup_notifier;
+@@ -824,6 +1405,13 @@ static int cam_probe(struct platform_device *pdev)
+ 	ret = v4l2_async_nf_register(&cam->notifier);
+ 	if (ret)
+ 		goto cleanup_notifier;
++	if (cam->rear) {
++		mutex_lock(&cam->lock);
++		ret = cam_rear_check(cam);
++		mutex_unlock(&cam->lock);
++		if (ret)
++			goto unregister_notifier;
++	}
+ 	ret = media_device_register(&cam->media);
+ 	if (ret)
+ 		goto unregister_notifier;
+@@ -875,5 +1463,6 @@ static struct platform_driver cam_driver = {
+ };
+ module_platform_driver(cam_driver);
+ 
+-MODULE_DESCRIPTION("Exynos 7420 CSIS1/FLITE1 RAW10 capture");
++MODULE_ALIAS("platform:" CAM_NAME);
++MODULE_DESCRIPTION("Exynos 7420 dual CSIS/FLITE RAW10 capture");
+ MODULE_LICENSE("GPL");

@@ -72,8 +72,80 @@ def extract_front_mode(isp, mode):
     return f"s5k4e6-evt1-{width}x{height}.bin", sequence
 
 
+# The diagnostic string for sensor ID 0x2102 / 0xf0 is "Rev. 3", but
+# GetEVTVer (0x7b41e) sets selector 4, not 3 (0xc7). It uses BurstMode
+# at 0x7baf4 and the 0x276400 table. Counts here are rows, not words.
+REAR_MODES = {
+    0: (5328, 3000, 5880, 3168, 0x1C8504, 0x1C8570),
+    6: (2664, 1500, 5880, 1586, 0x1C9594, 0x1C95F4),
+}
+
+
+def extract_rear_mode(isp, mode):
+    """Build big-endian length-prefixed I2C messages for a cold start."""
+    width, height, hts, vts, setup, timing = REAR_MODES[mode]
+    sequence = bytearray(b"S2P2\x01" + bytes([mode]))
+
+    def message(payload):
+        sequence.extend(struct.pack(">H", len(payload)))
+        sequence.extend(payload)
+
+    def write(reg, value, size=2):
+        message(struct.pack(">H", reg) + value.to_bytes(size, "big"))
+
+    def table(offset, count):
+        for size, reg, value in register_rows(isp, offset, count):
+            write(reg, value, size)
+
+    def burst(offset, length, reg):
+        data = isp[offset:offset + length]
+        if len(data) != length or data[:2] != struct.pack(">H", reg):
+            raise ValueError(f"invalid rear I2C burst at {offset:#x}")
+        message(data)
+
+    # Reset and settle before this program. No sensor stream-on in the blob.
+    write(0x6028, 0x4000)
+    write(0x6214, 0x7970)
+    write(0x6218, 0x7150)
+    write(0x6226, 1)
+    write(0x6028, 0x4000)
+    write(0x70D4, 1)
+    write(0x306C, 0x4000)
+    write(0x306A, 0)
+    write(0x6028, 0x2000)
+    write(0x602A, 0x11D0)
+    write(0x6F12, 1, 1)
+    write(0x6004, 1)
+    write(0x602A, 0x4000)
+    burst(0x1C79B4, 266, 0x6F12)
+    table(0x1C7AC0, 4)
+    table(0x1C7AF0, 215)
+
+    if mode == 6:
+        table(0x1C944C, 5)
+        burst(0x1C9488, 266, 0x6F12)
+    table(setup, 8 if mode == 6 else 9)
+    burst(timing, 18, 0x0340)
+    burst(timing + 18, 10, 0x0380)
+    timing_data = struct.unpack_from(">9H", isp, timing)
+    if timing_data[1:3] != (vts, hts) or timing_data[-2:] != (width, height):
+        raise ValueError(f"unexpected rear mode {mode} timing")
+    table(timing + 28, 43)
+    ptr = struct.unpack_from("<I", isp, 0x276400 + mode * 4)[0]
+    words = struct.unpack_from("<I", isp, 0x1CAA24 + mode * 4)[0]
+    if words != 27:
+        raise ValueError(f"unexpected rear mode {mode} suffix")
+    table(ptr, words // 3)
+    write(0x6028, 0x2000)
+    write(0x602A, 0x11D0)
+    write(0x6F12, 1, 1)
+    write(0x0B0E, 0, 1)
+    write(0x6028, 0x4000)
+    return f"s5k2p2-f0-{width}x{height}.bin", sequence
+
+
 def extract_rear_tables(isp):
-    """Export the main Rev. 3 register tables identified by the firmware selector."""
+    """Export legacy selector 3 (0xc7) tables, not the 0xf0 cold-start program."""
     pointers = struct.unpack_from("<9I", isp, 0x276458)
     word_counts = struct.unpack_from("<9I", isp, 0x1CAA7C)
     tables = [("s5k2p2_global", 0x1C44EC, 0x618)]
@@ -82,7 +154,7 @@ def extract_rear_tables(isp):
         for index, (offset, words) in enumerate(zip(pointers, word_counts))
     )
     lines = [
-        "/* S5K2P2 Rev. 3 table data extracted from fimc_is_fw2_2p2.bin. */",
+        "/* S5K2P2 selector 3 (0xc7) table data extracted from fimc_is_fw2_2p2.bin. */",
         "/* Table rows only. Companion and sensor bring-up have separate sequences. */",
         "struct s5k2p2_reg { unsigned char width; unsigned short reg, value; };",
         "",
@@ -101,15 +173,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("isp", type=Path, help="stock fimc_is_fw2_2p2.bin")
     parser.add_argument("output", type=Path, help="destination directory")
-    parser.add_argument("--rear-tables", action="store_true",
-                        help="export Rev. 3 S5K2P2 tables as a C header")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--rear", action="store_true",
+                       help="extract SM-G9209 S5K2P2 0xf0 cold-start I2C programs")
+    group.add_argument("--rear-tables", action="store_true",
+                       help="export legacy selector 3 (0xc7) tables for analysis only")
     args = parser.parse_args()
 
     try:
         isp = args.isp.read_bytes()
         if hashlib.sha256(isp).hexdigest() != ISP_SHA256:
             raise ValueError("unexpected ISP firmware SHA-256")
-        if args.rear_tables:
+        if args.rear:
+            files = [extract_rear_mode(isp, mode) for mode in REAR_MODES]
+        elif args.rear_tables:
             files = [("s5k2p2-rev3-tables.h", extract_rear_tables(isp).encode())]
         else:
             files = [extract_front_mode(isp, mode) for mode in MODES]
