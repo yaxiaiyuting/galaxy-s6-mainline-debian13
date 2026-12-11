@@ -1,0 +1,65 @@
+// SAD Linux —— fastfetch 配置
+//
+// 设计说明
+// --------
+// · logo 用 rootfs/sad-linux/sad.txt（17 行 × 29 列死鱼眼企鹅，带 $1..$4 占位符）
+//   $1 灰黑羽毛 / $2 白色肚皮 / $3 橙色嘴脚 / $4 珊瑚红字，和 fastfetch 右侧字段同高
+// · 所有字段都走 /usr/local/bin/sad-fetch-fields.sh，因为每个字段都要带 fallback
+//   （有没有 panfrost、有没有 zram、有没有 EDID、有没有桌面会话）
+// · ⚠️ Command 模块跑 shell 命令的字段名是 **"text"**，不是 "shell"/"format"/"output"
+//   fastfetch 2.40.4 实测：写错字段名会被静默忽略、整个模块不输出（不报错）
+// · ⚠️ Custom 模块的 "format" 为空时，fastfetch 会沿用上一个 custom 模块的 format，
+//   容易误判成"配置生效了"
+// · 想单独看某个字段的值：sad-fetch-fields.sh <field>，all 可一次列全部
+//
+// 调色板（256 色）
+//   242 = 灰黑（羽毛）  37 = 白（肚皮）  214 = 橙（嘴/脚）  203 = 珊瑚红（字）
+{
+  "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+
+  "logo": {
+    "type": "file",
+    "source": "/root/.config/fastfetch/sad.txt",
+    "padding": { "top": 0, "left": 1, "right": 2 },
+    "color": {
+      "1": "38;5;242",
+      "2": "37",
+      "3": "38;5;214",
+      "4": "38;5;203"
+    }
+  },
+
+  "display": {
+    "separator": ": ",
+    "key": { "width": 18 },
+    "color": {
+      "keys": "38;5;203",
+      "title": "38;5;203"
+    }
+  },
+
+  "modules": [
+    "title",
+    "separator",
+
+    { "type": "command", "key": "OS",              "text": "/usr/local/bin/sad-fetch-fields.sh os" },
+    { "type": "command", "key": "Origin",          "text": "/usr/local/bin/sad-fetch-fields.sh origin" },
+    { "type": "command", "key": "Base",            "text": "/usr/local/bin/sad-fetch-fields.sh base" },
+    { "type": "command", "key": "Host",            "text": "/usr/local/bin/sad-fetch-fields.sh host" },
+    { "type": "command", "key": "Kernel",          "text": "/usr/local/bin/sad-fetch-fields.sh kernel" },
+    { "type": "command", "key": "Bootloader",      "text": "/usr/local/bin/sad-fetch-fields.sh bootloader" },
+    { "type": "command", "key": "CPU",             "text": "/usr/local/bin/sad-fetch-fields.sh cpu" },
+    { "type": "command", "key": "GPU",             "text": "/usr/local/bin/sad-fetch-fields.sh gpu" },
+    { "type": "command", "key": "Display",         "text": "/usr/local/bin/sad-fetch-fields.sh display" },
+    { "type": "command", "key": "Modem",           "text": "/usr/local/bin/sad-fetch-fields.sh modem" },
+    { "type": "command", "key": "DE",              "text": "/usr/local/bin/sad-fetch-fields.sh de" },
+    { "type": "command", "key": "Shell",           "text": "/usr/local/bin/sad-fetch-fields.sh shell" },
+    { "type": "command", "key": "Memory",          "text": "/usr/local/bin/sad-fetch-fields.sh memory" },
+
+    { "type": "custom",  "key": "Motivation",      "format": "Pure spite" },
+    { "type": "custom",  "key": "Samsung Support", "format": "/dev/null" },
+
+    "break",
+    "colors"
+  ]
+}

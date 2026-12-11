@@ -1,0 +1,182 @@
+# SAD Linux —— fastfetch 开机横幅
+
+**SAD** = **S**amsung **A**ctually **D**isaster
+
+给这台 SM-G9209（Exynos 7420 + Debian 13 + GNOME 48 Wayland）配一套会自嘲的开机横幅：
+17 行 × 29 列的死鱼眼企鹅，右侧字段严丝合缝对齐。
+
+```
+             .--------.          root@sad
+           .'          '.        --------
+          /  ____  ____  \       OS:              SAD Linux 1.0 (SAD Ain't Dead)
+         |  ( _o )( o_ )  |      Origin:          Samsung Actually Disaster
+         |     \____/     |      Base:            Debian GNU/Linux 13 (trixie) aarch64
+        /|    .'    '.    |\     Host:            Samsung Galaxy S6 (SM-G9209)
+       / |   /        \   | \    Kernel:          Linux 7.4.0-rc5-dirty-camera
+      |  |  |          |  |  |   Bootloader:      S-Boot -> uniLoader
+      |  |  |          |  |  |   CPU:             Exynos 7420 (8) @ 2.10 GHz
+      |  \  \          /  /  |   GPU:             Mali-T760 MP8 (Panfrost / Mesa 25.0.7)
+       \  '. '.      .' .'  /    Display:         1440x2560 @ 60 Hz [DECON7/DSIM]
+        '._  '--------'  _.'     Modem:           Qualcomm MDM9635 (4G LTE / VoLTE / SMS)
+           /===\    /===\        DE:              GNOME 48.7
+          `----'    `----'       Shell:           bash 5.2.37
+                                 Memory:          1601 MiB / 2870 MiB (zram lz4)
+              SAD Linux          Motivation:      Pure spite
+      Samsung Actually Disaster  Samsung Support: /dev/null
+```
+
+---
+
+## 装
+
+```bash
+cd rootfs/sad-linux
+sudo ./setup-sad-linux.sh                  # 装给 root（本机当前只有 root）
+sudo ./setup-sad-linux.sh --user alice     # 装给普通用户
+sudo ./setup-sad-linux.sh --hostname       # 顺手把 hostname 改成 sad（标题才显示 root@sad）
+sudo ./setup-sad-linux.sh --check          # 只检查依赖和现状
+sudo ./setup-sad-linux.sh --uninstall      # 摘掉钩子和配置
+```
+
+装完新开一个终端就会看到；或直接 `sad-fetch`。
+
+**依赖**：`fastfetch`（Debian 13 自带 `apt install fastfetch`，本机实测 2.40.4）
+
+---
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `sad.txt` | 17×29 死鱼眼企鹅，带 `$1..$4` 调色占位符（fastfetch logo） |
+| `sad-plain.txt` | 同图案无着色版（用于 motd / vim 启动页之类） |
+| `config.jsonc` | fastfetch 配置：logo、配色、13 个字段 + 2 个彩蛋 |
+| `sad-fetch-fields.sh` | 字段取值器，13 个子命令，每个都带 fallback |
+| `bashrc-snippet.sh` | 带守卫的 `.bashrc` 钩子（只在交互式 shell 跑） |
+| `setup-sad-linux.sh` | 安装/卸载/检查 |
+
+### 配色
+
+```
+$1  38;5;242   灰黑（羽毛）
+$2  37         白（肚皮）
+$3  38;5;214   橙（嘴 / 脚）
+$4  38;5;203   珊瑚红（字）
+```
+
+字段的 key 和 title 都用 203（珊瑚红），和 `$4` 同一色号。
+
+### 字段
+
+| 字段 | 取值方式 |
+|---|---|
+| OS | 静态 `SAD Linux 1.0 (SAD Ain't Dead)` |
+| Origin | 静态 `Samsung Actually Disaster` |
+| Base | `/etc/os-release` 的 `PRETTY_NAME` + `uname -m` |
+| Host | `/proc/device-tree/model`，去掉板级代号（`zeroflte`）只留型号 |
+| Kernel | `uname -sr` |
+| Bootloader | 静态 `S-Boot -> uniLoader` |
+| CPU | `/proc/cpuinfo` 的 Hardware + `nproc` + 大核 `cpuinfo_max_freq` |
+| GPU | 遍历 `/sys/class/drm/card*` 找 `panfrost`，型号从 device tree 的 compatible 取，Mesa 版本从 dpkg |
+| Display | `/sys/class/drm/card*-*/modes`，刷新率 DSI 面板无 EDID 故兜底 60 |
+| Modem | 看 `/sys/bus/pci/devices/0001:01:00.0` 或 `/dev/wwan0qmi0` 是否存在 |
+| DE | `gnome-shell --version` + `$XDG_SESSION_TYPE` |
+| Shell | `$BASH_VERSION` |
+| Memory | `/proc/meminfo` + `/sys/block/zram0/comp_algorithm` |
+| Motivation | 静态 `Pure spite` |
+| Samsung Support | 静态 `/dev/null` |
+
+单独查某个字段：
+```bash
+sad-fetch-fields.sh gpu        # Mali-T760 MP8 (Panfrost / Mesa 25.0.7)
+sad-fetch-fields.sh all        # 一次列全部 13 个
+```
+
+---
+
+## 踩过的两个坑（fastfetch 2.40.4 实测）
+
+### 坑 1：Command 模块的字段名是 `"text"`，不是 `"shell"`
+
+```jsonc
+// ✗ 静默失效，整个模块不输出，也不报错
+{ "type": "command", "key": "GPU", "shell":  "/usr/local/bin/sad-fetch-fields.sh gpu" }
+
+// ✓ 正确
+{ "type": "command", "key": "GPU", "text":   "/usr/local/bin/sad-fetch-fields.sh gpu" }
+```
+
+实测 `"text"` 能跑，`"shell"` / `"format"` / `"output"` 全部静默忽略。
+
+### 坑 2：Custom 模块的 `format` 为空时会**沿用上一个 custom 的值**
+
+```jsonc
+{ "type": "custom", "key": "A", "format": "VAL-ONE" },
+{ "type": "custom", "key": "B", "shell":  "echo whatever" },   // 字段名写错，format 为空
+{ "type": "custom", "key": "C", "output": "echo whatever" }    // 同上
+
+// 实测输出：
+//   A: VAL-ONE
+//   B: VAL-ONE     ← 不是空，是抄了 A
+//   C: VAL-ONE
+```
+
+**⇒ 这个行为很容易让人误以为"配置生效了"。** 排查时一定要用完全不同的值逐个验证。
+
+### 坑 3：并排布局依赖光标定位转义，`cat` 出来的样子是折叠的
+
+fastfetch 实际输出是先打 logo，再用 `\e[<n>A`（上跳）+ `\e[<n>C`（右移）把光标移回去打字段。
+所以：
+
+```bash
+fastfetch | cat              # 看起来是"logo 在上、字段在下"—— 假的
+fastfetch                    # 在真终端里才是并排
+```
+
+要验证渲染结果，得把光标转义解释一遍（本仓库调试时用过一个小 Python 渲染器）。
+
+### 坑 4：非 TTY 环境下 fastfetch 会退化成折叠布局
+
+`ssh host fastfetch`（不分配 TTY）会看到堆叠输出。要测并排效果必须 `ssh -t` 或直接在终端里跑。
+
+---
+
+## hostname 说明
+
+`title` 模块显示的是 `<user>@<hostname>`。要得到截图里的 `root@sad`：
+
+```bash
+sudo ./setup-sad-linux.sh --hostname
+# 等价于：
+hostnamectl set-hostname sad
+sed -i -E 's|^127\.0\.1\.1.*|127.0.1.1\tsad|' /etc/hosts
+```
+
+改回来：`hostnamectl set-hostname <原名>` 并同步 `/etc/hosts`。
+
+**本机当前状态：hostname 已从 `g9209` 改为 `sad`（2026-12-12）。**
+
+---
+
+## 守卫逻辑
+
+`.bashrc` 里追加的是：
+
+```bash
+if [[ $- == *i* ]] && [[ -z "${SAD_NO_FETCH:-}" ]] && command -v fastfetch >/dev/null 2>&1; then
+    fastfetch
+fi
+```
+
+三道守卫：
+
+1. `[[ $- == *i* ]]` —— 只在**交互式** shell 跑。`scp`、`sftp`、`ssh host cmd`、管道都不会触发
+2. `[[ -z "${SAD_NO_FETCH:-}" ]]` —— 临时关掉：`SAD_NO_FETCH=1 bash`
+3. `command -v fastfetch` —— 没装就静默跳过（不会因为缺包就在每次开终端时报错）
+
+实测：
+```
+非交互 bash          → 无输出 ✓
+SAD_NO_FETCH=1 bash -i → 0 次   ✓
+bash -i（正常）        → 弹出   ✓
+```
