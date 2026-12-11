@@ -47,6 +47,7 @@
     { "type": "command", "key": "Base",            "text": "/usr/local/bin/sad-fetch-fields.sh base" },
     { "type": "command", "key": "Host",            "text": "/usr/local/bin/sad-fetch-fields.sh host" },
     { "type": "command", "key": "Kernel",          "text": "/usr/local/bin/sad-fetch-fields.sh kernel" },
+    { "type": "command", "key": "Uptime",          "text": "/usr/local/bin/sad-fetch-fields.sh uptime" },
     { "type": "command", "key": "Bootloader",      "text": "/usr/local/bin/sad-fetch-fields.sh bootloader" },
     { "type": "command", "key": "CPU",             "text": "/usr/local/bin/sad-fetch-fields.sh cpu" },
     { "type": "command", "key": "GPU",             "text": "/usr/local/bin/sad-fetch-fields.sh gpu" },
@@ -55,6 +56,8 @@
     { "type": "command", "key": "DE",              "text": "/usr/local/bin/sad-fetch-fields.sh de" },
     { "type": "command", "key": "Shell",           "text": "/usr/local/bin/sad-fetch-fields.sh shell" },
     { "type": "command", "key": "Memory",          "text": "/usr/local/bin/sad-fetch-fields.sh memory" },
+    { "type": "command", "key": "Swap",            "text": "/usr/local/bin/sad-fetch-fields.sh swap" },
+    { "type": "command", "key": "zram",            "text": "/usr/local/bin/sad-fetch-fields.sh zram" },
 
     { "type": "custom",  "key": "Motivation",      "format": "Pure spite" },
     { "type": "custom",  "key": "Samsung Support", "format": "/dev/null" },

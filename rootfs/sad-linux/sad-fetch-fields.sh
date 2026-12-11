@@ -8,7 +8,7 @@
 #   · config.jsonc 里只需一行 `{ "type": "command", "shell": "… gpu" }`
 #
 # 用法： sad-fetch-fields.sh <field>
-#   os origin base host kernel bootloader cpu gpu display modem de shell memory all
+#   os origin base host kernel uptime bootloader cpu gpu display modem de shell memory swap zram all
 set -u
 
 get() { printf '%s\n' "${1:-未知}"; }
@@ -183,23 +183,73 @@ f_shell() {
     esac
 }
 
+# 把 kB 变成人类可读（<1 GiB 用 MiB，否则 GiB 带一位小数）
+human_kb() {
+    awk -v k="${1:-0}" 'BEGIN{
+        if (k >= 1048576) printf "%.2f GiB", k/1048576;
+        else              printf "%.0f MiB", k/1024;
+    }'
+}
+
 f_memory() {
-    local total avail used algo
+    local total avail used pct
     read -r total avail < <(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{print t, a}' /proc/meminfo)
-    if [ -n "${total:-}" ] && [ -n "${avail:-}" ]; then
-        used=$(( (total - avail) / 1024 ))
-        total=$(( total / 1024 ))
-        algo=""
-        if [ -e /sys/block/zram0/comp_algorithm ]; then
-            algo=$(grep -oE '\[[a-z0-9+]+' /sys/block/zram0/comp_algorithm 2>/dev/null | tr -d '[')
-        fi
-        if [ -n "$algo" ]; then
-            get "${used} MiB / ${total} MiB (zram ${algo})"
-        else
-            get "${used} MiB / ${total} MiB"
-        fi
+    if [ -z "${total:-}" ] || [ -z "${avail:-}" ]; then
+        get "未知"; return
+    fi
+    used=$(( total - avail ))
+    # 百分比按 used/total 算，和 free(1) 的 used 口径一致
+    pct=$(awk -v u="$used" -v t="$total" 'BEGIN{printf "%d", (t>0 ? u*100/t : 0)}')
+    get "$(human_kb "$used") / $(human_kb "$total") (${pct}%)"
+}
+
+# Swap：把 /proc/swaps 里所有条目汇总（本机是 /swapfile + /dev/zram0 两块）
+f_swap() {
+    local total used pct parts zused
+    read -r total used < <(awk 'NR>1 {t+=$3; u+=$4} END{printf "%d %d", t, u}' /proc/swaps 2>/dev/null)
+    [ -z "${total:-}" ] && total=0
+    [ -z "${used:-}" ] && used=0
+    if [ "$total" = "0" ]; then
+        get "无"; return
+    fi
+    pct=$(awk -v u="$used" -v t="$total" 'BEGIN{printf "%d", (t>0 ? u*100/t : 0)}')
+    parts=$(awk 'NR>1 {printf "%s%s", (n++ ? " + " : ""), $1}' /proc/swaps 2>/dev/null)
+    get "$(human_kb "$used") / $(human_kb "$total") (${pct}%) · ${parts}"
+}
+
+# zram 明细：原始大小 → 压缩后大小（压缩比，算法）
+# mm_stat 的字段顺序（内核 4.19+ 稳定）：
+#   orig_data_size compr_data_size mem_used_total mem_limit mem_used_max same_pages ...
+f_zram() {
+    local z=/sys/block/zram0 orig compr algo ratio pct
+    if [ ! -d "$z" ]; then
+        get "未启用"; return
+    fi
+    read -r orig compr < <(awk '{print $1, $2}' "$z/mm_stat" 2>/dev/null)
+    if [ -z "${orig:-}" ] || [ "${orig:-0}" = "0" ]; then
+        # 还没有页面被压过
+        algo=$(grep -oE '\[[a-z0-9_-]+' "$z/comp_algorithm" 2>/dev/null | tr -d '[')
+        get "空（${algo:-?}，容量 $(human_kb "$(cat $z/disksize 2>/dev/null || echo 0)" 2>/dev/null || echo 0)）"
+        return
+    fi
+    algo=$(grep -oE '\[[a-z0-9_-]+' "$z/comp_algorithm" 2>/dev/null | tr -d '[')
+    ratio=$(awk -v o="$orig" -v c="$compr" 'BEGIN{printf "%.1f", (c>0 ? o/c : 0)}')
+    # 省下多少：1 - compr/orig
+    pct=$(awk -v o="$orig" -v c="$compr" 'BEGIN{printf "%d", (o>0 ? (1 - c/o)*100 : 0)}')
+    get "$(human_kb $((orig / 1024))) → $(human_kb $((compr / 1024)))（${ratio}:1，省 ${pct}%，${algo:-?}）"
+}
+
+f_uptime() {
+    local s d h m
+    s=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null)
+    [ -z "${s:-}" ] && { get "未知"; return; }
+    d=$(( s / 86400 )); h=$(( (s % 86400) / 3600 )); m=$(( (s % 3600) / 60 ))
+    if [ "$d" -gt 0 ]; then
+        get "${d} 天 ${h} 小时 ${m} 分"
+    elif [ "$h" -gt 0 ]; then
+        get "${h} 小时 ${m} 分"
     else
-        get "未知"
+        get "${m} 分"
     fi
 }
 
@@ -217,10 +267,13 @@ case "${1:-all}" in
     de)         f_de ;;
     shell)      f_shell ;;
     memory)     f_memory ;;
+    swap)       f_swap ;;
+    zram)       f_zram ;;
+    uptime)     f_uptime ;;
     all)
-        for k in os origin base host kernel bootloader cpu gpu display modem de shell memory; do
+        for k in os origin base host kernel uptime bootloader cpu gpu display modem de shell memory swap zram; do
             printf '%-11s %s\n' "$k" "$("$0" "$k")"
         done
         ;;
-    *) echo "未知字段: $1 (可用: os origin base host kernel bootloader cpu gpu display modem de shell memory all)" >&2; exit 1 ;;
+    *) echo "未知字段: $1 (可用: os origin base host kernel uptime bootloader cpu gpu display modem de shell memory swap zram all)" >&2; exit 1 ;;
 esac

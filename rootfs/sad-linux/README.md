@@ -13,16 +13,19 @@
          |     \____/     |      Base:            Debian GNU/Linux 13 (trixie) aarch64
         /|    .'    '.    |\     Host:            Samsung Galaxy S6 (SM-G9209)
        / |   /        \   | \    Kernel:          Linux 7.4.0-rc5-dirty-camera
+      |  |  |          |  |  |   Uptime:          34 分
       |  |  |          |  |  |   Bootloader:      S-Boot -> uniLoader
-      |  |  |          |  |  |   CPU:             Exynos 7420 (8) @ 2.10 GHz
-      |  \  \          /  /  |   GPU:             Mali-T760 MP8 (Panfrost / Mesa 25.0.7)
-       \  '. '.      .' .'  /    Display:         1440x2560 @ 60 Hz [DECON7/DSIM]
-        '._  '--------'  _.'     Modem:           Qualcomm MDM9635 (4G LTE / VoLTE / SMS)
-           /===\    /===\        DE:              GNOME 48.7
-          `----'    `----'       Shell:           bash 5.2.37
-                                 Memory:          1601 MiB / 2870 MiB (zram lz4)
-              SAD Linux          Motivation:      Pure spite
-      Samsung Actually Disaster  Samsung Support: /dev/null
+      |  \  \          /  /  |   CPU:             Exynos 7420 (8) @ 2.10 GHz
+       \  '. '.      .' .'  /    GPU:             Mali-T760 MP8 (Panfrost / Mesa 25.0.7)
+        '._  '--------'  _.'     Display:         1440x2560 @ 60 Hz [DECON7/DSIM]
+           /===\    /===\        Modem:           Qualcomm MDM9635 (4G LTE / VoLTE / SMS)
+          `----'    `----'       DE:              GNOME 48.7
+                                 Shell:           bash 5.2.37
+              SAD Linux          Memory:          1.57 GiB / 2.80 GiB (56%)
+      Samsung Actually Disaster  Swap:            483 MiB / 11.00 GiB (4%) · /swapfile + /dev/zram0
+                                 zram:            471 MiB → 164 MiB（2.9:1，省 65%，lz4）
+                                 Motivation:      Pure spite
+                                 Samsung Support: /dev/null
 ```
 
 ---
@@ -82,7 +85,10 @@ $4  38;5;203   珊瑚红（字）
 | Modem | 看 `/sys/bus/pci/devices/0001:01:00.0` 或 `/dev/wwan0qmi0` 是否存在 |
 | DE | `gnome-shell --version` + `$XDG_SESSION_TYPE` |
 | Shell | `$BASH_VERSION` |
-| Memory | `/proc/meminfo` + `/sys/block/zram0/comp_algorithm` |
+| Uptime | `/proc/uptime`，按 天/小时/分 分档 |
+| Memory | `/proc/meminfo` 的 `MemTotal`/`MemAvailable`，带百分比 |
+| Swap | `/proc/swaps` 汇总**所有**条目（本机是 `/swapfile` 8 GiB + `/dev/zram0` 3 GiB 两块），带百分比和来源 |
+| zram | `zram0/mm_stat` 的 `orig_data_size`/`compr_data_size`，算压缩比和省下的百分比，算法从 `comp_algorithm` 读当前项 |
 | Motivation | 静态 `Pure spite` |
 | Samsung Support | 静态 `/dev/null` |
 
@@ -91,6 +97,34 @@ $4  38;5;203   珊瑚红（字）
 sad-fetch-fields.sh gpu        # Mali-T760 MP8 (Panfrost / Mesa 25.0.7)
 sad-fetch-fields.sh all        # 一次列全部 13 个
 ```
+
+---
+
+## Swap 与 zram 为什么分成两行
+
+本机的 swap 不是一块，而是两块，优先级不同：
+
+```
+$ cat /proc/swaps
+Filename        Type       Size      Used      Priority
+/swapfile       file       8388604   0         10
+/dev/zram0      partition  3145724   494104    100     ← 优先级更高，先用它
+```
+
+- **`Swap` 行**汇总全部（`/proc/swaps` 每行累加），并列出用了哪几块
+- **`zram` 行**单独看压缩效率：`orig → compr`（压缩比、省下百分比、当前算法）
+
+`zram0/mm_stat` 的字段顺序（内核 4.19+ 稳定）：
+
+```
+orig_data_size  compr_data_size  mem_used_total  mem_limit  mem_used_max  same_pages  ...
+```
+
+只取前两个算压缩比，因为后几个字段在不同内核/补丁上顺序会变。
+
+本机当前：`471 MiB → 164 MiB`，压缩比 2.9:1，省 65%，算法 `lz4`
+（`comp_algorithm` 里可选 `lzo-rle lzo [lz4] lz4hc zstd`，方括号是当前生效项；
+另外还有一个 `g9209-zram-recompress.timer` 每小时用 `lz4hc` 重压冷页）
 
 ---
 
