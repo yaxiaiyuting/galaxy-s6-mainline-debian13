@@ -1,0 +1,81 @@
+// SAD Linux —— fastfetch **简版**配置（开机自动跑这个）
+//
+// 为什么要两个配置
+// ----------------
+// 全版有 22 个字段 + 2 个彩蛋 = 24 行信息，而 logo 只有 17 行，
+// 信息块会往下探出 7 行，视觉上头重脚轻（2026-12-12 实测）。
+//
+// 简版砍到 14 个字段，渲染出来是 18 行：1 title + 1 separator + 14 字段
+// + 1 break + 1 colors，和 17 行 logo 基本齐平（只多 1 行）。
+//
+// 分工：
+//   .bashrc 自动执行  → 本文件（config-lite.jsonc，14 字段）
+//   手动 sad-fetch    → config.jsonc（22 字段全版）
+//   手动 sad-fetch-lite → 本文件
+//   裸跑 fastfetch    → config.jsonc（全版，因为它是默认配置名）
+//
+// 简版留下的字段是「一眼能认出这台机器」的那些：
+//   身份  OS / Host / Kernel / Uptime
+//   硬件  CPU / GPU / Display / Modem / Battery
+//   会话  DE
+//   资源  Memory / Swap / zram
+//   彩蛋  Samsung Support
+//
+// 砍掉的（想看就 sad-fetch）：Origin / Base / Bootloader / Terminal / Shell /
+//                            Packages / Locale / Disk / Local IP / Motivation
+{
+  "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+
+  "logo": {
+    "type": "file",
+    "source": "/root/.config/fastfetch/sad.txt",
+    "padding": { "top": 0, "left": 1, "right": 2 },
+    "color": {
+      "1": "38;5;242",
+      "2": "37",
+      "3": "38;5;214",
+      "4": "38;5;203"
+    }
+  },
+
+  "display": {
+    "separator": ": ",
+    "key": { "width": 18 },
+    "color": {
+      "keys": "38;5;203",
+      "title": "38;5;203"
+    }
+  },
+
+  "modules": [
+    "title",
+    "separator",
+
+    // 身份
+    { "type": "command", "key": "OS",              "text": "/usr/local/bin/sad-fetch-fields.sh os" },
+    { "type": "command", "key": "Host",            "text": "/usr/local/bin/sad-fetch-fields.sh host" },
+    { "type": "command", "key": "Kernel",          "text": "/usr/local/bin/sad-fetch-fields.sh kernel" },
+    { "type": "command", "key": "Uptime",          "text": "/usr/local/bin/sad-fetch-fields.sh uptime" },
+
+    // 硬件
+    { "type": "command", "key": "CPU",             "text": "/usr/local/bin/sad-fetch-fields.sh cpu" },
+    { "type": "command", "key": "GPU",             "text": "/usr/local/bin/sad-fetch-fields.sh gpu" },
+    { "type": "command", "key": "Display",         "text": "/usr/local/bin/sad-fetch-fields.sh display" },
+    { "type": "command", "key": "Modem",           "text": "/usr/local/bin/sad-fetch-fields.sh modem" },
+    { "type": "command", "key": "Battery",         "text": "/usr/local/bin/sad-fetch-fields.sh battery" },
+
+    // 会话
+    { "type": "command", "key": "DE",              "text": "/usr/local/bin/sad-fetch-fields.sh de" },
+
+    // 资源
+    { "type": "command", "key": "Memory",          "text": "/usr/local/bin/sad-fetch-fields.sh memory" },
+    { "type": "command", "key": "Swap",            "text": "/usr/local/bin/sad-fetch-fields.sh swap" },
+    { "type": "command", "key": "zram",            "text": "/usr/local/bin/sad-fetch-fields.sh zram" },
+
+    // 彩蛋
+    { "type": "custom",  "key": "Samsung Support", "format": "/dev/null" },
+
+    "break",
+    "colors"
+  ]
+}

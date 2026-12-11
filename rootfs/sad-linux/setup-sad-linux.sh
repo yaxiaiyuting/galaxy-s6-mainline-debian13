@@ -64,7 +64,8 @@ do_check() {
     done
     echo "=== 目标状态（用户 $TARGET_USER，home=$HOME_DIR）==="
     [ -x "$BIN/sad-fetch-fields.sh" ] && say "已装 $BIN/sad-fetch-fields.sh" || say "未装 sad-fetch-fields.sh"
-    [ -f "$FF_DIR/config.jsonc" ] && say "已装 $FF_DIR/config.jsonc" || say "未装 config.jsonc"
+    [ -f "$FF_DIR/config.jsonc" ]      && say "已装 $FF_DIR/config.jsonc（全版）"      || say "未装 config.jsonc"
+    [ -f "$FF_DIR/config-lite.jsonc" ] && say "已装 $FF_DIR/config-lite.jsonc（简版）" || say "未装 config-lite.jsonc"
     if grep -qF "$BEGIN_MARK" "$BASHRC" 2>/dev/null; then
         say "已装 .bashrc 钩子"
     else
@@ -93,8 +94,10 @@ do_uninstall() {
         say "（$BASHRC 里没有钩子）"
     fi
     echo "== 删配置 =="
-    rm -f "$FF_DIR/config.jsonc" "$FF_DIR/sad.txt" "$FF_DIR/sad-plain.txt" "$BIN/sad-fetch"
-    say "✓ 已删 $FF_DIR/{config.jsonc,sad.txt,sad-plain.txt} 和 $BIN/sad-fetch"
+    rm -f "$FF_DIR/config.jsonc" "$FF_DIR/config-lite.jsonc" "$FF_DIR/sad.txt" "$FF_DIR/sad-plain.txt" \
+          "$BIN/sad-fetch" "$BIN/sad-fetch-lite"
+    say "✓ 已删 $FF_DIR/{config.jsonc,config-lite.jsonc,sad.txt,sad-plain.txt}"
+    say "✓ 已删 $BIN/{sad-fetch,sad-fetch-lite}"
     say "（保留 $BIN/sad-fetch-fields.sh，它本身无害）"
     echo "== hostname 不动 =="
     say "当前 hostname: $(hostname)（要改回来：hostnamectl set-hostname <名字>）"
@@ -104,29 +107,39 @@ do_install() {
     need_root
     command -v fastfetch >/dev/null 2>&1 || die "缺 fastfetch，先 apt install fastfetch"
 
-    echo "== 1/5 字段取值器 =="
+    echo "== 1/5 字段取值器 + 两个快捷命令 =="
     install -m 0755 "$SRC/sad-fetch-fields.sh" "$BIN/sad-fetch-fields.sh"
+    # sad-fetch：全版（22 字段）
     cat > "$BIN/sad-fetch" << 'WRAP'
 #!/bin/sh
-# SAD Linux —— 跑一次 fastfetch
+# SAD Linux —— 全版 fastfetch（22 字段）
 exec fastfetch --config "${HOME:-/root}/.config/fastfetch/config.jsonc" "$@"
 WRAP
-    chmod 0755 "$BIN/sad-fetch"
+    # sad-fetch-lite：简版（14 字段，和 logo 齐平）
+    cat > "$BIN/sad-fetch-lite" << 'WRAP'
+#!/bin/sh
+# SAD Linux —— 简版 fastfetch（14 字段，和 17 行 logo 齐平）
+exec fastfetch --config "${HOME:-/root}/.config/fastfetch/config-lite.jsonc" "$@"
+WRAP
+    chmod 0755 "$BIN/sad-fetch" "$BIN/sad-fetch-lite"
     say "✓ $BIN/sad-fetch-fields.sh"
-    say "✓ $BIN/sad-fetch"
+    say "✓ $BIN/sad-fetch（全版 22 字段）"
+    say "✓ $BIN/sad-fetch-lite（简版 14 字段）"
 
     echo "== 2/5 logo 与配置 =="
     install -d -m 0755 "$FF_DIR"
     install -m 0644 "$SRC/sad.txt"       "$FF_DIR/sad.txt"
     install -m 0644 "$SRC/sad-plain.txt" "$FF_DIR/sad-plain.txt"
-    install -m 0644 "$SRC/config.jsonc"  "$FF_DIR/config.jsonc"
-    say "✓ $FF_DIR/{sad.txt,sad-plain.txt,config.jsonc}"
+    install -m 0644 "$SRC/config.jsonc"      "$FF_DIR/config.jsonc"
+    install -m 0644 "$SRC/config-lite.jsonc" "$FF_DIR/config-lite.jsonc"
+    say "✓ $FF_DIR/{sad.txt,sad-plain.txt,config.jsonc,config-lite.jsonc}"
 
     echo "== 3/5 配置里的 logo 路径指向目标用户 =="
     # config.jsonc 默认写 /root/.config/fastfetch/sad.txt；装给别的用户要改路径
     if [ "$HOME_DIR" != "/root" ]; then
-        sed -i "s|/root/.config/fastfetch/sad.txt|$FF_DIR/sad.txt|" "$FF_DIR/config.jsonc"
-        say "✓ logo 路径 → $FF_DIR/sad.txt"
+        sed -i "s|/root/.config/fastfetch/sad.txt|$FF_DIR/sad.txt|" \
+            "$FF_DIR/config.jsonc" "$FF_DIR/config-lite.jsonc"
+        say "✓ logo 路径 → $FF_DIR/sad.txt（两个配置都改了）"
     else
         say "✓ logo 路径已是 /root/... （无需改）"
     fi
@@ -156,7 +169,9 @@ WRAP
 
     echo
     echo "== 完成 =="
-    echo "  新开一个终端就会看到 SAD Linux；或直接跑：  sad-fetch"
+    echo "  新开一个终端 → 简版（14 字段，和 logo 齐平）"
+    echo "  sad-fetch      → 全版（22 字段）"
+    echo "  sad-fetch-lite → 简版"
     echo "  临时关掉这一次：  SAD_NO_FETCH=1 bash"
     echo "  摘掉全部：        $0 --uninstall"
 }

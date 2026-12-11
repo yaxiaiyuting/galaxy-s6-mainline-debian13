@@ -5,6 +5,17 @@
 给这台 SM-G9209（Exynos 7420 + Debian 13 + GNOME 48 Wayland）配一套会自嘲的开机横幅：
 17 行 × 29 列的死鱼眼企鹅，右侧字段严丝合缝对齐。
 
+**两档详细度**（因为字段堆到 22 个就会把 logo 压扁）：
+
+| 触发方式 | 配置 | 内容 | 行数 |
+|---|---|---|---|
+| 打开终端（自动） | `config-lite.jsonc` | 14 字段 | **17 行，和 logo 齐平** |
+| `sad-fetch` | `config.jsonc` | 22 字段 + 2 彩蛋 | 26 行 |
+| `sad-fetch-lite` | `config-lite.jsonc` | 14 字段 | 17 行 |
+| 裸跑 `fastfetch` | `config.jsonc` | 全版 | 26 行 |
+
+下面是**简版**的实际样子：
+
 ```
              .--------.          root@sad
            .'          '.        --------
@@ -41,7 +52,12 @@ sudo ./setup-sad-linux.sh --check          # 只检查依赖和现状
 sudo ./setup-sad-linux.sh --uninstall      # 摘掉钩子和配置
 ```
 
-装完新开一个终端就会看到；或直接 `sad-fetch`。
+装完新开一个终端就会看到**简版**。要看全版：
+
+```bash
+sad-fetch        # 全版，22 字段
+sad-fetch-lite   # 简版，14 字段
+```
 
 **依赖**：`fastfetch`（Debian 13 自带 `apt install fastfetch`，本机实测 2.40.4）
 
@@ -53,7 +69,8 @@ sudo ./setup-sad-linux.sh --uninstall      # 摘掉钩子和配置
 |---|---|
 | `sad.txt` | 17×29 死鱼眼企鹅，带 `$1..$4` 调色占位符（fastfetch logo） |
 | `sad-plain.txt` | 同图案无着色版（用于 motd / vim 启动页之类） |
-| `config.jsonc` | fastfetch 配置：logo、配色、13 个字段 + 2 个彩蛋 |
+| `config.jsonc` | fastfetch **全版**配置：22 个字段 + 2 个彩蛋（`sad-fetch` 用）|
+| `config-lite.jsonc` | fastfetch **简版**配置：14 个字段（开机自动跑这个，17 行和 logo 齐平）|
 | `sad-fetch-fields.sh` | 字段取值器，13 个子命令，每个都带 fallback |
 | `bashrc-snippet.sh` | 带守卫的 `.bashrc` 钩子（只在交互式 shell 跑） |
 | `setup-sad-linux.sh` | 安装/卸载/检查 |
@@ -230,7 +247,14 @@ sed -i -E 's|^127\.0\.1\.1.*|127.0.1.1\tsad|' /etc/hosts
 
 ```bash
 if [[ $- == *i* ]] && [[ -z "${SAD_NO_FETCH:-}" ]] && command -v fastfetch >/dev/null 2>&1; then
-    fastfetch
+    _sad_cfg="${HOME:-/root}/.config/fastfetch/config-lite.jsonc"
+    [ -f "$_sad_cfg" ] || _sad_cfg=""      # 简版缺失时退回默认配置，不至于啥都不显示
+    if [ -n "$_sad_cfg" ]; then
+        fastfetch --config "$_sad_cfg"
+    else
+        fastfetch
+    fi
+    unset _sad_cfg
 fi
 ```
 
