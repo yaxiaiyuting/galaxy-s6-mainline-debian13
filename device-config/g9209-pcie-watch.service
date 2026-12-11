@@ -1,0 +1,14 @@
+[Unit]
+Description=G9209 PCIe0 (WiFi) link-loss incident recorder
+Documentation=file:/home/duanjb666/g9209-mainline-port/docs/WiFi第二次失联-静默断链取证-20261211.md
+After=network.target
+
+[Service]
+Type=forking
+ExecStart=/usr/local/bin/g9209-pcie-watch.sh start 250 43200
+ExecStop=/usr/local/bin/g9209-pcie-watch.sh stop
+RemainAfterExit=yes
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
